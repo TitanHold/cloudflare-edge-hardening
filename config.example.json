@@ -1,0 +1,171 @@
+{
+  "account_id": "00000000000000000000000000000000",
+  "list_name": "us_ca_untrustworthy",
+  "zones": [
+    {
+      "name": "example.com",
+      "waf": {
+        "extra_blocked_prefixes": []
+      },
+      "settings": {
+        "ssl": "strict",
+        "always_use_https": "on",
+        "automatic_https_rewrites": "on",
+        "min_tls_version": "1.2",
+        "tls_1_3": "zrt",
+        "http3": "on",
+        "0rtt": "on",
+        "early_hints": "on",
+        "brotli": "on",
+        "ech": "on",
+        "browser_check": "on",
+        "websockets": "off",
+        "tls_client_auth": "off",
+        "security_header": {
+          "strict_transport_security": {
+            "enabled": true,
+            "max_age": 31536000,
+            "include_subdomains": true,
+            "preload": true,
+            "nosniff": true
+          }
+        }
+      },
+      "bot_management": {
+        "enable_js": true,
+        "fight_mode": true,
+        "crawler_protection": "enabled",
+        "is_robots_txt_managed": false
+      },
+      "managed_headers": {
+        "remove_x_powered_by": true
+      },
+      "response_headers": {
+        "Cross-Origin-Opener-Policy": "same-origin",
+        "Cross-Origin-Resource-Policy": "same-site"
+      },
+      "rate_limit": {
+        "requests_per_period": 100,
+        "period": 10,
+        "mitigation_timeout": 10,
+        "action": "block",
+        "expression": "(not cf.client.bot)",
+        "description": "Rate limit excessive requests per IP (exclude verified bots)"
+      },
+      "url_rewrites": [
+        {
+          "host": "docs.example.com",
+          "target_prefix": "/docs",
+          "paths": ["/", "/sitemap.xml", "/llms.txt"],
+          "description": "Rewrite docs.example.com root, sitemap.xml, and llms.txt to /docs/"
+        }
+      ],
+      "caa_records": [
+        {"tag": "issue", "value": "letsencrypt.org"},
+        {"tag": "issuewild", "value": "letsencrypt.org"},
+        {"tag": "issue", "value": "pki.goog; cansignhttpexchanges=yes"},
+        {"tag": "issuewild", "value": "pki.goog; cansignhttpexchanges=yes"},
+        {"tag": "iodef", "value": "mailto:security@example.com"}
+      ],
+      "verify": {
+        "zaraz_enabled": true,
+        "rum_token": "00000000000000000000000000000001",
+        "discovery_paths_200": ["/robots.txt", "/llms.txt", "/sitemap.xml", "/sitemap-hub.xml"]
+      }
+    },
+    {
+      "name": "app.example.com",
+      "waf": {
+        "extra_blocked_prefixes": ["/docs/", "/scripts/"]
+      },
+      "settings": {
+        "ssl": "strict",
+        "always_use_https": "on",
+        "automatic_https_rewrites": "on",
+        "min_tls_version": "1.2",
+        "tls_1_3": "zrt",
+        "http3": "on",
+        "0rtt": "on",
+        "early_hints": "on",
+        "brotli": "on",
+        "ech": "on",
+        "browser_check": "on",
+        "websockets": "off",
+        "security_header": {
+          "strict_transport_security": {
+            "enabled": true,
+            "max_age": 31536000,
+            "include_subdomains": true,
+            "preload": true,
+            "nosniff": true
+          }
+        }
+      },
+      "bot_management": {
+        "enable_js": true,
+        "fight_mode": true,
+        "crawler_protection": "enabled",
+        "is_robots_txt_managed": false
+      },
+      "managed_headers": {
+        "remove_x_powered_by": true
+      },
+      "response_headers": {
+        "Cross-Origin-Opener-Policy": "same-origin",
+        "Cross-Origin-Resource-Policy": "same-site"
+      },
+      "rate_limit": {
+        "requests_per_period": 100,
+        "period": 10,
+        "mitigation_timeout": 10,
+        "action": "block",
+        "expression": "(not cf.client.bot)",
+        "description": "Rate limit excessive requests per IP (exclude verified bots)"
+      },
+      "rum_config_rule": {
+        "allow_auto_rum_hosts": ["status.app.example.com"]
+      },
+      "caa_records": [
+        {"tag": "issue", "value": "letsencrypt.org"},
+        {"tag": "issuewild", "value": "letsencrypt.org"},
+        {"tag": "issue", "value": "pki.goog; cansignhttpexchanges=yes"},
+        {"tag": "issuewild", "value": "pki.goog; cansignhttpexchanges=yes"},
+        {"tag": "iodef", "value": "mailto:security@example.com"}
+      ],
+      "verify": {
+        "zaraz_enabled": false,
+        "rum_token": "00000000000000000000000000000002",
+        "discovery_paths_200": ["/robots.txt", "/sitemap.xml"]
+      }
+    }
+  ],
+  "bulk_redirects": {
+    "list_name": "pages_dev_redirects",
+    "description": "Redirect default *.pages.dev hostnames to canonical custom domains",
+    "rule_description": "Redirect *.pages.dev mirrors to custom domains",
+    "redirects": [
+      {
+        "source_url": "example-site.pages.dev/",
+        "target_url": "https://example.com/",
+        "status_code": 301,
+        "include_subdomains": true,
+        "subpath_matching": true,
+        "preserve_query_string": true,
+        "preserve_path_suffix": true
+      },
+      {
+        "source_url": "docs-example.pages.dev/",
+        "target_url": "https://docs.example.com/",
+        "status_code": 301,
+        "include_subdomains": true,
+        "subpath_matching": true,
+        "preserve_query_string": true,
+        "preserve_path_suffix": true
+      }
+    ]
+  },
+  "pages_projects": [
+    {"name": "example-site", "compatibility_date": "2026-11-22"},
+    {"name": "docs-example", "compatibility_date": "2026-11-22"}
+  ]
+}

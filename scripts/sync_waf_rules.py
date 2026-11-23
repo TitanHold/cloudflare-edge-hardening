@@ -1,0 +1,201 @@
+#!/usr/bin/env python3
+"""
+Deploy the generated 5-rule Free-plan Cloudflare WAF Custom Rules bundle
+(`output/waf_rules_bundle.json`) to target Cloudflare zones via the Rulesets API.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+DEFAULT_BASE_URL = "https://api.cloudflare.com/client/v4"
+
+
+def cf_request(
+    token: str,
+    method: str,
+    path: str,
+    payload: object | None = None,
+    base_url: str = DEFAULT_BASE_URL,
+) -> dict:
+    url = f"{base_url.rstrip('/')}{path}"
+    body = json.dumps(payload).encode("utf-8") if payload is not None else None
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "User-Agent": "Cloudflare-Edge-Hardening-WAF-Sync/1.0",
+        },
+        method=method,
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", "ignore")
+        raise RuntimeError(f"HTTP {exc.code} on {method} {path}: {err_body}") from exc
+    if not data.get("success", False):
+        raise RuntimeError(f"Cloudflare API {method} {path} failed: {data.get('errors')}")
+    return data
+
+
+def resolve_target_zones(
+    zone_names: list[str] | None,
+    config_path: Path | None,
+) -> list[str]:
+    ordered: list[str] = []
+    if config_path is not None:
+        if not config_path.exists():
+            raise FileNotFoundError(f"Config file not found: {config_path}")
+        cfg = json.loads(config_path.read_text(encoding="utf-8"))
+        for z in cfg.get("zones") or []:
+            name = (z.get("name") or "").strip()
+            if name and name not in ordered:
+                ordered.append(name)
+    for name in zone_names or []:
+        cleaned = name.strip()
+        if cleaned and cleaned not in ordered:
+            ordered.append(cleaned)
+    if not ordered:
+        raise ValueError("No target zones specified. Pass --zones <zone...> or --config <config.json>.")
+    return ordered
+
+
+def sync_waf_rules(
+    bundle_path: Path,
+    zone_names: list[str],
+    account_id: str | None = None,
+    token: str | None = None,
+    dry_run: bool = False,
+    base_url: str = DEFAULT_BASE_URL,
+) -> dict[str, list[dict]]:
+    if not bundle_path.exists():
+        raise FileNotFoundError(f"WAF bundle not found: {bundle_path}")
+
+    bundle = json.loads(bundle_path.read_text(encoding="utf-8"))
+    zones_cfg: dict[str, list[dict]] = bundle.get("zones") or {}
+
+    resolved_rules: dict[str, tuple[str, list[dict]]] = {}
+    for zname in zone_names:
+        if zname in zones_cfg:
+            profile_name = zname
+            rules = zones_cfg[zname]
+        elif "default" in zones_cfg:
+            profile_name = "default"
+            rules = zones_cfg["default"]
+        else:
+            raise KeyError(
+                f"Neither {zname!r} nor 'default' profile present in {bundle_path} (available: {list(zones_cfg)})"
+            )
+
+        if len(rules) > 5:
+            raise ValueError(f"Zone {zname} ({profile_name}) has {len(rules)} rules (exceeds Free-plan cap of 5)")
+        for idx, r in enumerate(rules, 1):
+            elen = len(r["expression"])
+            if elen >= 4096:
+                raise ValueError(f"{zname} ({profile_name}) rule #{idx} expression length {elen} >= 4096 limit")
+        resolved_rules[zname] = (profile_name, rules)
+
+    if dry_run:
+        print(
+            f"DRY RUN: {bundle_path} (generated {bundle.get('generated_utc')}, "
+            f"Rule 3 ASNs={bundle.get('rule3_asn_count')})"
+        )
+        for zname, (profile_name, rules) in resolved_rules.items():
+            print(f"  Zone: {zname} (profile={profile_name}, {len(rules)} rules)")
+            for idx, r in enumerate(rules, 1):
+                print(f"    [{idx}] action={r['action']:17s} len={len(r['expression']):4d} | {r['description']}")
+        return {z: rules for z, (_, rules) in resolved_rules.items()}
+
+    resolved_token = token or os.environ.get("CLOUDFLARE_API_TOKEN", "").strip()
+    resolved_account = account_id or os.environ.get("CLOUDFLARE_ACCOUNT_ID", "").strip()
+    if not resolved_token:
+        raise ValueError("Missing CLOUDFLARE_API_TOKEN or --token")
+    if not resolved_account:
+        raise ValueError("Missing CLOUDFLARE_ACCOUNT_ID or --account-id")
+
+    zones_resp = cf_request(
+        resolved_token,
+        "GET",
+        f"/zones?account.id={resolved_account}&per_page=50",
+        base_url=base_url,
+    )
+    zone_id_map = {z["name"]: z["id"] for z in zones_resp.get("result") or []}
+
+    deployed: dict[str, list[dict]] = {}
+    for zname, (profile_name, rules) in resolved_rules.items():
+        if zname not in zone_id_map:
+            raise RuntimeError(f"Zone {zname!r} not found in account {resolved_account}")
+        zid = zone_id_map[zname]
+        payload = {
+            "name": "default",
+            "rules": rules,
+        }
+        res = cf_request(
+            resolved_token,
+            "PUT",
+            f"/zones/{zid}/rulesets/phases/http_request_firewall_custom/entrypoint",
+            payload=payload,
+            base_url=base_url,
+        )
+        rules_out = (res.get("result") or {}).get("rules") or []
+        deployed[zname] = rules_out
+        print(f"DEPLOYED {zname} (zone_id={zid}, profile={profile_name}): {len(rules_out)} WAF custom rules active")
+        for idx, r in enumerate(rules_out, 1):
+            print(
+                f"  [{idx}] id={r.get('id')} action={r.get('action'):17s} "
+                f"enabled={r.get('enabled')} | {r.get('description')}"
+            )
+    return deployed
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Deploy 5-rule WAF custom ruleset bundle to Cloudflare zones.")
+    parser.add_argument(
+        "--bundle",
+        type=Path,
+        default=Path(__file__).resolve().parent.parent / "output" / "waf_rules_bundle.json",
+        help="Path to waf_rules_bundle.json",
+    )
+    parser.add_argument(
+        "--zones",
+        nargs="*",
+        default=None,
+        help="Target Cloudflare zone names (falls back to 'default' bundle profile if no per-zone override exists)",
+    )
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=None,
+        help="Optional config JSON containing zones[].name (used if --zones is omitted or in addition to --zones)",
+    )
+    parser.add_argument("--account-id", default=None, help="Cloudflare Account ID")
+    parser.add_argument("--token", default=None, help="Cloudflare API Token")
+    parser.add_argument("--dry-run", action="store_true", help="Validate bundle without calling Cloudflare API")
+    args = parser.parse_args()
+
+    try:
+        zones = resolve_target_zones(args.zones, args.config)
+        sync_waf_rules(
+            bundle_path=args.bundle,
+            zone_names=zones,
+            account_id=args.account_id,
+            token=args.token,
+            dry_run=args.dry_run,
+        )
+    except Exception as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

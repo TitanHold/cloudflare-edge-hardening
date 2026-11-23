@@ -1,0 +1,129 @@
+# Cloudflare Edge Hardening Toolkit
+
+A zero-dependency Python 3 suite to harden, optimize, and verify Cloudflare **Free-plan** zones and Cloudflare Pages deployments via the Cloudflare v4 API, paired with a daily-refreshable **5-rule Zero-Gap WAF stack** and an **ASN-deduplicated `< 10,000`-entry IP threat list**.
+
+No third-party Python packages are required — everything runs on the Python 3.10+ standard library.
+
+---
+
+## What Is Included
+
+### 1. Security & Performance Hardening (`scripts/apply_hardening.py`)
+Applies idempotent Cloudflare Free-plan zone, DNS, Pages, and account optimizations from a declarative `config.json`:
+- **Transport & TLS:** Strict SSL, Always Use HTTPS, Automatic HTTPS Rewrites, TLS 1.2 minimum, TLS 1.3 + 0-RTT, Encrypted Client Hello (ECH), HSTS (`max-age=31536000; includeSubDomains; preload; nosniff`), and mTLS client auth off when unused.
+- **Performance & Attack Surface:** HTTP/3, Early Hints (`103`), Brotli compression, WebSockets disabled on static origins, Managed Headers (`X-Powered-By` removal), and strict response security headers (`Cross-Origin-Opener-Policy: same-origin` + `Cross-Origin-Resource-Policy: same-site`).
+- **Bot & Abuse Mitigation:** Bot Fight Mode + JS Detections + Crawler Protection, `is_robots_txt_managed: false` to preserve explicit sitemaps, Browser Integrity Check, and Free-plan `http_ratelimit` (`100 req / 10s` per `cf.colo.id` + `ip.src`, excluding `cf.client.bot`).
+- **Canonical Domains & Pages Hygiene:** Account-wide `301` Bulk Redirects from default `*.pages.dev` mirrors to canonical custom domains, subdomain URL rewrites (`/`, `/sitemap.xml`, `/llms.txt`), Zone Configuration Rule `disable_rum` scoping guards, CAA records with `iodef`, and Pages `compatibility_date` alignment.
+
+### 2. Five-Rule Free-Plan WAF & `< 10,000`-Entry IP Blocklist
+Overcomes Cloudflare Dashboard's 100-line CSV upload limit and Free-plan quotas (5 custom WAF rules, 10,000 custom IP list entries, 4,096-character rule expressions):
+1. **Rule 1 (`block`, no bot exemption):** Blocks invalid HTTP methods (`POST`/`PUT`/`DELETE` except `POST /cdn-cgi/zaraz/*` and `POST /cdn-cgi/rum`), leaked repo metadata (`/.git/`, `/.github/`, `/.wrangler/`, `/AGENTS.md`, `/README.md`, `/_headers`, `/_redirects`, plus per-zone custom blocked prefixes), CMS/exploit probes (`/.env`, `.php`/`.asp`/`.sql`/`.bak`), path traversal/SQLi/XSS query patterns, and offensive scanners (`sqlmap`, `nikto`, `nmap`, `nuclei`, `ffuf`, etc.).
+2. **Rule 2 (`block`, `not cf.client.bot`):** Enforces a 27-country explicit allowlist, blocks global Tor (`T1`) and unknown GeoIP (`XX`), and blocks `$us_ca_untrustworthy` (`< 10,000` deduplicated CIDRs/IPs).
+3. **Rule 3 (`block`, `not cf.client.bot`):** Offloads `~475` high-abuse global hosting, VPS, bulletproof, commercial VPN, scanner, and Spamhaus `ASN-DROP` ASNs directly into inline `ip.src.asnum in {...}`, freeing IP list slots for single-IP/small-CIDR threat intel.
+4. **Rule 4 (`managed_challenge`, `not cf.client.bot`):** Challenges non-CA/US traffic from vetted allied countries.
+5. **Rule 5 (`managed_challenge`, `not cf.client.bot`):** Challenges CA/US empty User-Agents, `HTTP/1.0`, and scripted scrapers (`python-requests`, `aiohttp`, `httpx`, `go-http-client`, `scrapy`, `headlesschrome`, etc.) while exempting discovery endpoints (`/robots.txt`, `/llms.txt`, `/llms-full.txt`, `*/llms.txt`, `*/sitemap.xml`, `/sitemap-hub.xml`, `/.well-known/security.txt`).
+
+### 3. Live Edge Verification (`scripts/verify_live.py`)
+Probes live endpoints after deployment to verify HTTP status codes, security headers, WAF block/challenge behavior, discovery exemptions, optional Zaraz/RUM integrity (single beacon check), and `*.pages.dev` canonical redirects.
+
+---
+
+## Quick Start
+
+1. Copy the template config and customize it for your own domains:
+   ```powershell
+   Copy-Item config.example.json config.json
+   ```
+   ```bash
+   cp config.example.json config.json
+   ```
+
+2. Build and verify the WAF bundle and IP threat list locally:
+   ```powershell
+   python scripts/build_blocklist.py --config config.json
+   python scripts/verify_blocklist.py
+   ```
+
+3. Preview all API operations with `--dry-run` (no credentials required):
+   ```powershell
+   python scripts/sync_cloudflare.py --dry-run
+   python scripts/sync_waf_rules.py --config config.json --dry-run
+   python scripts/apply_hardening.py --config config.json --dry-run
+   ```
+
+4. Deploy to Cloudflare using a scoped API token in environment variables only:
+   ```powershell
+   $env:CLOUDFLARE_API_TOKEN = "your_api_token_here"
+   $env:CLOUDFLARE_ACCOUNT_ID = "your_32_char_account_id"
+
+   python scripts/sync_cloudflare.py --list-name us_ca_untrustworthy
+   python scripts/sync_waf_rules.py --config config.json
+   python scripts/apply_hardening.py --config config.json
+   ```
+   ```bash
+   export CLOUDFLARE_API_TOKEN="your_api_token_here"
+   export CLOUDFLARE_ACCOUNT_ID="your_32_char_account_id"
+
+   python3 scripts/sync_cloudflare.py --list-name us_ca_untrustworthy
+   python3 scripts/sync_waf_rules.py --config config.json
+   python3 scripts/apply_hardening.py --config config.json
+   ```
+
+5. Verify the live site edge behavior:
+   ```powershell
+   python scripts/verify_live.py --config config.json
+   ```
+
+---
+
+## Required Least-Privilege Cloudflare API Token Permissions
+
+Create a Custom Token under **My Profile -> API Tokens -> Create Custom Token**:
+- **Account** -> `Account Filter Lists` -> `Edit` *(IP blocklist & Bulk Redirect list sync)*
+- **Account** -> `Account Rulesets` -> `Edit` *(optional: Account Bulk Redirect entrypoint rule)*
+- **Account** -> `Cloudflare Pages` -> `Edit` *(optional: Pages `compatibility_date` alignment)*
+- **Zone** -> `Zone` -> `Read`
+- **Zone** -> `Zone Settings` -> `Edit`
+- **Zone** -> `Zone WAF` -> `Edit` *(WAF Custom Rules & Rate Limiting)*
+- **Zone** -> `Bot Management` -> `Edit`
+- **Zone** -> `Transform Rules` -> `Edit` *(response headers & subdomain URL rewrites)*
+- **Zone** -> `Configuration Rules` -> `Edit` *(optional: `disable_rum` host guard)*
+- **Zone** -> `DNS` -> `Edit` *(optional: CAA records)*
+
+*(If you only run the blocklist and WAF ruleset sync without `apply_hardening.py`, only `Account Filter Lists: Edit`, `Zone WAF: Edit`, and `Zone: Read` are needed.)*
+
+---
+
+## Repository Structure
+
+```text
+cloudflare-edge-hardening/
+|-- config.example.json               # Sanitized RFC 2606 declarative template
+|-- docs/
+|   |-- SECURITY_AND_PERFORMANCE.md   # Cloudflare Free-plan optimization guide
+|   `-- ANALYTICS_AND_WAF_PITFALLS.md # Field-tested Zaraz, RUM & WAF edge-case notes
+|-- scripts/
+|   |-- build_blocklist.py            # Live feed aggregator + 5-rule WAF bundle builder
+|   |-- verify_blocklist.py           # Disjointness, canary & Rule-3 deduplication checks
+|   |-- sync_cloudflare.py            # Chunk-safe Custom IP List uploader (>100-line bypass)
+|   |-- sync_waf_rules.py             # Free-plan 5-rule WAF deployer
+|   |-- apply_hardening.py            # Declarative zone/DNS/Pages hardening script
+|   `-- verify_live.py                # Post-deploy live HTTP & security probe suite
+`-- tests/
+    |-- test_sync_cloudflare.py       # Ephemeral mock API tests for IP list upload/retries
+    `-- test_hardening_and_waf.py     # Unit & mock API tests for WAF profiles & hardening
+```
+
+## Running Tests
+
+Zero external dependencies or network access needed for the test suite:
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+## Further Reading
+
+- [Cloudflare Free-Plan Security & Performance Guide](docs/SECURITY_AND_PERFORMANCE.md)
+- [Analytics, Zaraz, RUM & WAF Edge-Case Pitfalls](docs/ANALYTICS_AND_WAF_PITFALLS.md)
+- [MIT License](LICENSE)

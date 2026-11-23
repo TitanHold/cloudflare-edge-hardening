@@ -1,0 +1,409 @@
+#!/usr/bin/env python3
+"""
+Apply declarative Cloudflare Free-plan security, performance, bot, DNS CAA,
+Bulk Redirect, and Pages hardening settings from a JSON configuration file.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+from pathlib import Path
+from typing import Any
+
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from sync_cloudflare import CloudflareAPIError, CloudflareClient, DEFAULT_BASE_URL
+
+ACCOUNT_HEX_RE = re.compile(r"^[0-9a-f]{32}$")
+PLACEHOLDER_ACCOUNT_ID = "0" * 32
+
+
+def _resolve_zone_ids(client: CloudflareClient, account_id: str, zone_names: list[str]) -> dict[str, str]:
+    resp = client.request("GET", f"/zones?account.id={account_id}&per_page=50")
+    found = {z["name"]: z["id"] for z in resp.get("result") or []}
+    missing = [name for name in zone_names if name not in found]
+    if missing:
+        raise CloudflareAPIError(f"Zones not found in account {account_id}: {', '.join(missing)}")
+    return found
+
+
+def _apply_zone_settings(client: CloudflareClient, zone_id: str, settings: dict[str, Any]) -> list[str]:
+    applied: list[str] = []
+    for setting_id, value in settings.items():
+        client.request("PATCH", f"/zones/{zone_id}/settings/{setting_id}", payload={"value": value})
+        applied.append(setting_id)
+    return applied
+
+
+def _apply_bot_management(client: CloudflareClient, zone_id: str, bot_cfg: dict[str, Any]) -> dict:
+    payload = {k: v for k, v in bot_cfg.items() if v is not None}
+    return client.request("PUT", f"/zones/{zone_id}/bot_management", payload=payload)["result"]
+
+
+def _apply_managed_headers(client: CloudflareClient, zone_id: str, mh_cfg: dict[str, Any]) -> dict | None:
+    if "remove_x_powered_by" not in mh_cfg:
+        return None
+    payload = {
+        "managed_response_headers": [
+            {"id": "remove_x-powered-by_header", "enabled": bool(mh_cfg["remove_x_powered_by"])},
+        ],
+    }
+    return client.request("PATCH", f"/zones/{zone_id}/managed_headers", payload=payload)["result"]
+
+
+def _apply_response_headers(client: CloudflareClient, zone_id: str, headers_cfg: dict[str, str]) -> dict:
+    headers_param = {
+        name: {"operation": "set", "value": str(val)}
+        for name, val in headers_cfg.items()
+    }
+    payload = {
+        "name": "Zone Security Response Headers",
+        "description": "Enforce edge security response headers",
+        "rules": [
+            {
+                "action": "rewrite",
+                "action_parameters": {"headers": headers_param},
+                "description": f"Set {', '.join(headers_cfg)}",
+                "enabled": True,
+                "expression": "true",
+            }
+        ],
+    }
+    return client.request(
+        "PUT",
+        f"/zones/{zone_id}/rulesets/phases/http_response_headers_transform/entrypoint",
+        payload=payload,
+    )["result"]
+
+
+def _apply_rate_limit(client: CloudflareClient, zone_id: str, rl_cfg: dict[str, Any]) -> dict:
+    payload = {
+        "name": "Zone Rate Limiting",
+        "description": "Free-plan edge rate limit",
+        "rules": [
+            {
+                "action": rl_cfg.get("action", "block"),
+                "description": rl_cfg.get("description", "Rate limit excessive requests per IP"),
+                "enabled": bool(rl_cfg.get("enabled", True)),
+                "expression": rl_cfg.get("expression", "(not cf.client.bot)"),
+                "ratelimit": {
+                    "characteristics": list(rl_cfg.get("characteristics") or ["cf.colo.id", "ip.src"]),
+                    "period": int(rl_cfg.get("period", 10)),
+                    "requests_per_period": int(rl_cfg.get("requests_per_period", 100)),
+                    "mitigation_timeout": int(rl_cfg.get("mitigation_timeout", 10)),
+                },
+            }
+        ],
+    }
+    return client.request("PUT", f"/zones/{zone_id}/rulesets/phases/http_ratelimit/entrypoint", payload=payload)["result"]
+
+
+def _apply_url_rewrites(client: CloudflareClient, zone_id: str, rewrites: list[dict[str, Any]]) -> dict:
+    rules = []
+    for item in rewrites:
+        host = item["host"]
+        prefix = item["target_prefix"]
+        paths = item.get("paths") or ["/"]
+        paths_expr = " ".join(f'"{p}"' for p in paths)
+        rules.append(
+            {
+                "action": "rewrite",
+                "action_parameters": {
+                    "uri": {
+                        "path": {
+                            "expression": f'concat("{prefix}", http.request.uri.path)',
+                        }
+                    }
+                },
+                "description": item.get("description", f"Rewrite {host} paths to {prefix}"),
+                "enabled": True,
+                "expression": f'(http.host eq "{host}" and http.request.uri.path in {{{paths_expr}}})',
+            }
+        )
+    payload = {"name": "default", "description": "Subdomain path rewrites", "rules": rules}
+    return client.request(
+        "PUT",
+        f"/zones/{zone_id}/rulesets/phases/http_request_transform/entrypoint",
+        payload=payload,
+    )["result"]
+
+
+def _apply_rum_config_rule(client: CloudflareClient, zone_id: str, rum_cfg: dict[str, Any]) -> dict | None:
+    allowed_hosts = [h.strip() for h in rum_cfg.get("allow_auto_rum_hosts") or [] if h.strip()]
+    if not allowed_hosts:
+        return None
+    if len(allowed_hosts) == 1:
+        expr = f'(http.host ne "{allowed_hosts[0]}")'
+    else:
+        hosts_expr = " ".join(f'"{h}"' for h in allowed_hosts)
+        expr = f"(not http.host in {{{hosts_expr}}})"
+
+    payload = {
+        "name": "Zone Configuration Rules",
+        "description": "Scope zone auto-RUM to explicit hostnames only",
+        "rules": [
+            {
+                "action": "set_config",
+                "action_parameters": {"disable_rum": True},
+                "description": f"Disable zone auto-RUM outside {', '.join(allowed_hosts)}",
+                "enabled": True,
+                "expression": expr,
+            }
+        ],
+    }
+    try:
+        return client.request(
+            "PUT",
+            f"/zones/{zone_id}/rulesets/phases/http_config_settings/entrypoint",
+            payload=payload,
+        )["result"]
+    except CloudflareAPIError as exc:
+        if exc.status_code != 404:
+            raise
+        create_payload = dict(payload, kind="zone", phase="http_config_settings")
+        return client.request("POST", f"/zones/{zone_id}/rulesets", payload=create_payload)["result"]
+
+
+def _apply_caa_records(client: CloudflareClient, zone_id: str, zone_name: str, desired: list[dict[str, str]]) -> int:
+    existing_resp = client.request("GET", f"/zones/{zone_id}/dns_records?type=CAA&per_page=100")
+    existing_pairs: set[tuple[str, str]] = set()
+    for rec in existing_resp.get("result") or []:
+        data = rec.get("data") or {}
+        if "tag" in data and "value" in data:
+            existing_pairs.add((str(data["tag"]), str(data["value"])))
+
+    created = 0
+    for rec in desired:
+        tag = str(rec["tag"])
+        val = str(rec["value"])
+        if (tag, val) in existing_pairs:
+            continue
+        client.request(
+            "POST",
+            f"/zones/{zone_id}/dns_records",
+            payload={
+                "type": "CAA",
+                "name": rec.get("name", zone_name),
+                "ttl": int(rec.get("ttl", 1)),
+                "data": {"flags": int(rec.get("flags", 0)), "tag": tag, "value": val},
+            },
+        )
+        existing_pairs.add((tag, val))
+        created += 1
+    return created
+
+
+def _apply_bulk_redirects(client: CloudflareClient, account_id: str, br_cfg: dict[str, Any]) -> dict:
+    list_name = br_cfg.get("list_name", "pages_dev_redirects")
+    description = br_cfg.get("description", "Redirect default hostnames to canonical custom domains")
+    lists = client.request("GET", f"/accounts/{account_id}/rules/lists")["result"] or []
+    target_list = next((lst for lst in lists if lst.get("name") == list_name), None)
+    if target_list is None:
+        target_list = client.request(
+            "POST",
+            f"/accounts/{account_id}/rules/lists",
+            payload={"name": list_name, "description": description[:500], "kind": "redirect"},
+        )["result"]
+    elif target_list.get("kind") != "redirect":
+        raise CloudflareAPIError(f"List '{list_name}' has kind={target_list.get('kind')!r}, expected 'redirect'")
+
+    items = []
+    for redir in br_cfg.get("redirects") or []:
+        entry = {
+            "source_url": redir["source_url"],
+            "target_url": redir["target_url"],
+            "status_code": int(redir.get("status_code", 301)),
+            "include_subdomains": bool(redir.get("include_subdomains", True)),
+            "subpath_matching": bool(redir.get("subpath_matching", True)),
+            "preserve_query_string": bool(redir.get("preserve_query_string", True)),
+            "preserve_path_suffix": bool(redir.get("preserve_path_suffix", True)),
+        }
+        items.append({"redirect": entry})
+
+    if items:
+        client.sync_items(account_id, target_list["id"], items, batch_size=0)
+
+    rs_payload = {
+        "name": "Bulk Redirects",
+        "description": description,
+        "rules": [
+            {
+                "action": "redirect",
+                "action_parameters": {"from_list": {"key": "http.request.full_uri", "name": list_name}},
+                "description": br_cfg.get("rule_description", "Redirect *.pages.dev mirrors to custom domains"),
+                "enabled": True,
+                "expression": f"http.request.full_uri in ${list_name}",
+            }
+        ],
+    }
+    try:
+        ruleset = client.request(
+            "PUT",
+            f"/accounts/{account_id}/rulesets/phases/http_request_redirect/entrypoint",
+            payload=rs_payload,
+        )["result"]
+    except CloudflareAPIError as exc:
+        if exc.status_code != 404:
+            raise
+        create_payload = dict(rs_payload, kind="root", phase="http_request_redirect")
+        ruleset = client.request("POST", f"/accounts/{account_id}/rulesets", payload=create_payload)["result"]
+
+    return {"list_id": target_list["id"], "redirect_count": len(items), "ruleset_id": ruleset.get("id")}
+
+
+def _apply_pages_projects(client: CloudflareClient, account_id: str, projects: list[dict[str, str]]) -> list[dict]:
+    updated = []
+    for proj in projects:
+        name = proj["name"]
+        compat = proj["compatibility_date"]
+        cur = client.request("GET", f"/accounts/{account_id}/pages/projects/{name}")["result"]
+        dep_cfgs = cur.get("deployment_configs") or {}
+        prod = dict(dep_cfgs.get("production") or {})
+        prev = dict(dep_cfgs.get("preview") or {})
+        prod["compatibility_date"] = compat
+        prev["compatibility_date"] = compat
+        res = client.request(
+            "PATCH",
+            f"/accounts/{account_id}/pages/projects/{name}",
+            payload={"deployment_configs": {"production": prod, "preview": prev}},
+        )["result"]
+        updated.append(
+            {
+                "name": name,
+                "production": res.get("deployment_configs", {}).get("production", {}).get("compatibility_date"),
+                "preview": res.get("deployment_configs", {}).get("preview", {}).get("compatibility_date"),
+            }
+        )
+    return updated
+
+
+def apply_hardening_config(
+    config: dict[str, Any],
+    account_id: str | None = None,
+    token: str | None = None,
+    dry_run: bool = False,
+    base_url: str = DEFAULT_BASE_URL,
+    poll_interval: float = 1.5,
+) -> dict[str, Any]:
+    zones_cfg = config.get("zones") or []
+    br_cfg = config.get("bulk_redirects")
+    pages_cfg = config.get("pages_projects") or []
+
+    if dry_run:
+        summary: dict[str, Any] = {"dry_run": True, "zones": [], "bulk_redirects": 0, "pages_projects": []}
+        print("DRY RUN: Planned Cloudflare hardening operations")
+        for z in zones_cfg:
+            zname = z["name"]
+            ops = [
+                k
+                for k in (
+                    "settings",
+                    "bot_management",
+                    "managed_headers",
+                    "response_headers",
+                    "rate_limit",
+                    "url_rewrites",
+                    "rum_config_rule",
+                    "caa_records",
+                )
+                if z.get(k)
+            ]
+            summary["zones"].append({"name": zname, "operations": ops})
+            print(f"  Zone {zname}: {', '.join(ops) or 'none'}")
+        if br_cfg and br_cfg.get("redirects"):
+            summary["bulk_redirects"] = len(br_cfg["redirects"])
+            print(f"  Account Bulk Redirects ({br_cfg.get('list_name', 'pages_dev_redirects')}): {len(br_cfg['redirects'])} rules")
+        if pages_cfg:
+            summary["pages_projects"] = [p["name"] for p in pages_cfg]
+            print(f"  Pages Projects: {', '.join(summary['pages_projects'])}")
+        return summary
+
+    resolved_token = (token or os.environ.get("CLOUDFLARE_API_TOKEN", "")).strip()
+    if not resolved_token:
+        raise ValueError("Missing Cloudflare API token. Set CLOUDFLARE_API_TOKEN or pass --token.")
+
+    client = CloudflareClient(token=resolved_token, base_url=base_url, poll_interval=poll_interval)
+
+    cfg_acc = (config.get("account_id") or "").strip()
+    resolved_acc = (account_id or os.environ.get("CLOUDFLARE_ACCOUNT_ID", "")).strip()
+    if not resolved_acc and cfg_acc and cfg_acc != PLACEHOLDER_ACCOUNT_ID and ACCOUNT_HEX_RE.match(cfg_acc):
+        resolved_acc = cfg_acc
+    if not resolved_acc:
+        resolved_acc = client.discover_account_id()
+
+    zone_names = [z["name"] for z in zones_cfg]
+    zone_ids = _resolve_zone_ids(client, resolved_acc, zone_names) if zone_names else {}
+
+    report: dict[str, Any] = {"account_id": resolved_acc, "zones": {}, "bulk_redirects": None, "pages_projects": []}
+    for z in zones_cfg:
+        zname = z["name"]
+        zid = zone_ids[zname]
+        zres: dict[str, Any] = {"zone_id": zid}
+        if z.get("settings"):
+            zres["settings"] = _apply_zone_settings(client, zid, z["settings"])
+        if z.get("bot_management"):
+            zres["bot_management"] = _apply_bot_management(client, zid, z["bot_management"])
+        if z.get("managed_headers"):
+            zres["managed_headers"] = _apply_managed_headers(client, zid, z["managed_headers"])
+        if z.get("response_headers"):
+            zres["response_headers"] = _apply_response_headers(client, zid, z["response_headers"]).get("id")
+        if z.get("rate_limit"):
+            zres["rate_limit"] = _apply_rate_limit(client, zid, z["rate_limit"]).get("id")
+        if z.get("url_rewrites"):
+            zres["url_rewrites"] = len(z["url_rewrites"])
+            _apply_url_rewrites(client, zid, z["url_rewrites"])
+        if z.get("rum_config_rule"):
+            res_rum = _apply_rum_config_rule(client, zid, z["rum_config_rule"])
+            zres["rum_config_rule"] = res_rum.get("id") if res_rum else None
+        if z.get("caa_records"):
+            zres["caa_created"] = _apply_caa_records(client, zid, zname, z["caa_records"])
+        report["zones"][zname] = zres
+        print(f"HARDENED {zname} (zone_id={zid}): {json.dumps(zres)}")
+
+    if br_cfg and br_cfg.get("redirects"):
+        report["bulk_redirects"] = _apply_bulk_redirects(client, resolved_acc, br_cfg)
+        print(f"BULK REDIRECTS: {json.dumps(report['bulk_redirects'])}")
+
+    if pages_cfg:
+        report["pages_projects"] = _apply_pages_projects(client, resolved_acc, pages_cfg)
+        print(f"PAGES PROJECTS: {json.dumps(report['pages_projects'])}")
+
+    return report
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Apply declarative Cloudflare Free-plan security, performance, DNS CAA, Redirect, and Pages hardening."
+    )
+    parser.add_argument("--config", type=Path, required=True, help="Path to JSON configuration file")
+    parser.add_argument("--account-id", default=None, help="Cloudflare Account ID (overrides config / env var)")
+    parser.add_argument("--token", default=None, help="Cloudflare API Token (defaults to CLOUDFLARE_API_TOKEN)")
+    parser.add_argument("--dry-run", action="store_true", help="Print planned changes without calling Cloudflare API")
+    parser.add_argument("--base-url", default=DEFAULT_BASE_URL, help=argparse.SUPPRESS)
+    args = parser.parse_args()
+
+    try:
+        if not args.config.exists():
+            raise FileNotFoundError(f"Config file not found: {args.config}")
+        cfg = json.loads(args.config.read_text(encoding="utf-8"))
+        apply_hardening_config(
+            config=cfg,
+            account_id=args.account_id,
+            token=args.token,
+            dry_run=args.dry_run,
+            base_url=args.base_url,
+        )
+    except Exception as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

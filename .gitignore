@@ -1,0 +1,15 @@
+# Generated threat feeds & reports (rebuilt via scripts/build_blocklist.py)
+output/
+
+# Local personal Cloudflare config (copy from config.example.json)
+config.json
+.env
+
+# Python bytecode & test caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# OS / editor artifacts
+.DS_Store
+Thumbs.db

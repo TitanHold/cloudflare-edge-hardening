@@ -1,0 +1,392 @@
+#!/usr/bin/env python3
+"""
+Sync a Cloudflare WAF Custom IP List CSV (<IP_OR_CIDR>,<DESCRIPTION>) directly
+to Cloudflare via the Lists API, bypassing the Dashboard's 100-line CSV upload limit.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ipaddress
+import json
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+LIST_NAME_RE = re.compile(r"^[a-z0-9_]{1,50}$")
+DEFAULT_BASE_URL = "https://api.cloudflare.com/client/v4"
+RETRY_BACKOFFS = (2, 4, 8, 16, 30)
+
+
+class CloudflareAPIError(RuntimeError):
+    """Raised on Cloudflare API errors or failed bulk operations."""
+
+    def __init__(self, message: str, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def load_csv_items(csv_path: Path, include_comments: bool = True) -> list[dict[str, str]]:
+    """Parse and validate <IP_OR_CIDR>,<DESCRIPTION> lines into Cloudflare API item dicts."""
+    if not csv_path.exists():
+        raise FileNotFoundError(f"CSV file not found: {csv_path}")
+
+    items: list[dict[str, str]] = []
+    seen: set[str] = set()
+    lines = csv_path.read_text(encoding="utf-8").splitlines()
+
+    for idx, raw_line in enumerate(lines, start=1):
+        line = raw_line.strip()
+        if not line:
+            continue
+        if "," in line:
+            ip_part, comment_part = line.split(",", 1)
+        else:
+            ip_part, comment_part = line, ""
+
+        ip_str = ip_part.strip()
+        if idx == 1 and ip_str.lower() in ("ip", "value", "cidr"):
+            continue
+
+        # Validate IP/CIDR syntax
+        ipaddress.ip_network(ip_str, strict=False)
+        if ip_str in seen:
+            continue
+        seen.add(ip_str)
+
+        entry: dict[str, str] = {"ip": ip_str}
+        if include_comments:
+            comment = comment_part.strip()[:500]
+            if comment:
+                entry["comment"] = comment
+        items.append(entry)
+
+    if not items:
+        raise ValueError(f"No valid IP/CIDR entries found in {csv_path}")
+    return items
+
+
+class CloudflareClient:
+    """Zero-dependency Cloudflare v4 API client for Rules Lists."""
+
+    def __init__(
+        self,
+        token: str,
+        base_url: str = DEFAULT_BASE_URL,
+        timeout: int = 60,
+        poll_interval: float = 1.5,
+        poll_timeout: float = 300.0,
+    ) -> None:
+        self.token = token
+        self.base_url = base_url.rstrip("/")
+        self.timeout = timeout
+        self.poll_interval = poll_interval
+        self.poll_timeout = poll_timeout
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        payload: object | None = None,
+    ) -> dict:
+        url = f"{self.base_url}{path}"
+        body = json.dumps(payload).encode("utf-8") if payload is not None else None
+        headers = {
+            "Authorization": f"Bearer {self.token}",
+            "Content-Type": "application/json",
+            "User-Agent": "Cloudflare-US-CA-Blocklist-Sync/1.0",
+        }
+
+        for attempt in range(len(RETRY_BACKOFFS) + 1):
+            req = urllib.request.Request(url, data=body, headers=headers, method=method)
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                    if not data.get("success", False):
+                        raise CloudflareAPIError(
+                            f"Cloudflare API {method} {path} returned success=false: {data.get('errors')}",
+                            status_code=resp.status,
+                        )
+                    return data
+            except urllib.error.HTTPError as exc:
+                err_body = exc.read().decode("utf-8", "ignore")
+                if exc.code == 429 and attempt < len(RETRY_BACKOFFS):
+                    wait_s = RETRY_BACKOFFS[attempt]
+                    print(f"  [429 rate-limited] Waiting {wait_s}s before retry ({attempt + 1}/{len(RETRY_BACKOFFS)})...")
+                    time.sleep(wait_s)
+                    continue
+                raise CloudflareAPIError(
+                    f"HTTP {exc.code} on {method} {path}: {err_body}",
+                    status_code=exc.code,
+                ) from exc
+            except urllib.error.URLError as exc:
+                raise CloudflareAPIError(f"Network error on {method} {path}: {exc}") from exc
+
+        raise CloudflareAPIError(f"Exhausted retries on {method} {path}")
+
+    def discover_account_id(self) -> str:
+        resp = self.request("GET", "/accounts?per_page=50")
+        accounts = resp.get("result") or []
+        if len(accounts) == 1:
+            return accounts[0]["id"]
+        if not accounts:
+            raise CloudflareAPIError(
+                "No accounts returned by GET /accounts. Pass --account-id or set CLOUDFLARE_ACCOUNT_ID "
+                "(find Account ID in Cloudflare Dashboard -> Account Home -> right sidebar)."
+            )
+        summary = ", ".join(f"{a.get('name')} ({a.get('id')})" for a in accounts)
+        raise CloudflareAPIError(
+            f"Multiple Cloudflare accounts accessible ({summary}). "
+            "Pass --account-id or set CLOUDFLARE_ACCOUNT_ID to select one."
+        )
+
+    def get_or_create_ip_list(
+        self,
+        account_id: str,
+        list_name: str,
+        description: str,
+        list_id: str | None = None,
+    ) -> dict:
+        if list_id:
+            resp = self.request("GET", f"/accounts/{account_id}/rules/lists/{list_id}")
+            lst = resp["result"]
+            if lst.get("kind") != "ip":
+                raise CloudflareAPIError(f"List {list_id} has kind={lst.get('kind')!r}, expected 'ip'")
+            return lst
+
+        resp = self.request("GET", f"/accounts/{account_id}/rules/lists")
+        for lst in resp.get("result") or []:
+            if lst.get("name") == list_name:
+                if lst.get("kind") != "ip":
+                    raise CloudflareAPIError(
+                        f"Existing list '{list_name}' ({lst.get('id')}) has kind={lst.get('kind')!r}, expected 'ip'"
+                    )
+                return lst
+
+        created = self.request(
+            "POST",
+            f"/accounts/{account_id}/rules/lists",
+            payload={
+                "name": list_name,
+                "description": description[:500],
+                "kind": "ip",
+            },
+        )
+        return created["result"]
+
+    def wait_bulk_operation(self, account_id: str, operation_id: str) -> None:
+        deadline = time.monotonic() + self.poll_timeout
+        while True:
+            resp = self.request("GET", f"/accounts/{account_id}/rules/lists/bulk_operations/{operation_id}")
+            res = resp.get("result") or {}
+            status = res.get("status")
+            if status == "completed":
+                return
+            if status == "failed":
+                raise CloudflareAPIError(f"Bulk operation {operation_id} failed: {res.get('error') or res}")
+            if time.monotonic() >= deadline:
+                raise CloudflareAPIError(
+                    f"Timed out after {self.poll_timeout}s waiting for bulk operation {operation_id} (last status={status})"
+                )
+            time.sleep(self.poll_interval)
+
+    def sync_items(
+        self,
+        account_id: str,
+        list_id: str,
+        items: list[dict[str, str]],
+        batch_size: int = 0,
+    ) -> None:
+        if batch_size <= 0:
+            try:
+                resp = self.request("PUT", f"/accounts/{account_id}/rules/lists/{list_id}/items", payload=items)
+                op_id = resp["result"]["operation_id"]
+                print(f"  Atomic PUT submitted ({len(items):,} items, operation_id={op_id}); waiting for completion...")
+                self.wait_bulk_operation(account_id, op_id)
+                return
+            except CloudflareAPIError as exc:
+                if exc.status_code == 413:
+                    print("  [413 Payload Too Large] Falling back automatically to 1,000-item chunked upload...")
+                    batch_size = 1000
+                else:
+                    raise
+
+        total_batches = (len(items) + batch_size - 1) // batch_size
+        for i in range(0, len(items), batch_size):
+            chunk = items[i : i + batch_size]
+            batch_num = i // batch_size + 1
+            method = "PUT" if i == 0 else "POST"
+            resp = self.request(method, f"/accounts/{account_id}/rules/lists/{list_id}/items", payload=chunk)
+            op_id = resp["result"]["operation_id"]
+            print(
+                f"  Batch {batch_num}/{total_batches} ({method}, {len(chunk):,} items, op={op_id})..."
+            )
+            self.wait_bulk_operation(account_id, op_id)
+
+    def get_list(self, account_id: str, list_id: str) -> dict:
+        return self.request("GET", f"/accounts/{account_id}/rules/lists/{list_id}")["result"]
+
+
+def sync_csv_to_cloudflare(
+    csv_path: Path,
+    list_name: str = "us_ca_untrustworthy",
+    account_id: str | None = None,
+    token: str | None = None,
+    list_id: str | None = None,
+    description: str = "US & Canada untrustworthy/non-residential WAF blocklist",
+    batch_size: int = 0,
+    include_comments: bool = True,
+    dry_run: bool = False,
+    base_url: str = DEFAULT_BASE_URL,
+    poll_interval: float = 1.5,
+) -> dict:
+    if not LIST_NAME_RE.match(list_name):
+        raise ValueError(
+            f"Invalid --list-name {list_name!r}: must match ^[a-z0-9_]{{1,50}}$ (lowercase letters, digits, underscores)"
+        )
+
+    items = load_csv_items(csv_path, include_comments=include_comments)
+    payload_bytes = len(json.dumps(items).encode("utf-8"))
+
+    if dry_run:
+        print(f"DRY RUN: {csv_path}")
+        print(f"  List name:    {list_name}")
+        print(f"  Total items:  {len(items):,}")
+        print(f"  JSON payload: {payload_bytes / 1024:,.1f} KB ({payload_bytes:,} bytes)")
+        print("  Sample items:")
+        for sample in items[:3]:
+            print(f"    {json.dumps(sample)}")
+        return {"dry_run": True, "count": len(items), "payload_bytes": payload_bytes}
+
+    resolved_token = token or os.environ.get("CLOUDFLARE_API_TOKEN", "").strip()
+    if not resolved_token:
+        raise ValueError(
+            "Missing Cloudflare API token. Set CLOUDFLARE_API_TOKEN or pass --token "
+            "(required permission: Account -> Account Filter Lists -> Edit)."
+        )
+
+    client = CloudflareClient(
+        token=resolved_token,
+        base_url=base_url,
+        poll_interval=poll_interval,
+    )
+
+    resolved_account = account_id or os.environ.get("CLOUDFLARE_ACCOUNT_ID", "").strip()
+    if not resolved_account:
+        try:
+            resolved_account = client.discover_account_id()
+        except CloudflareAPIError as exc:
+            raise CloudflareAPIError(
+                f"Could not auto-discover Account ID ({exc}). "
+                "Set CLOUDFLARE_ACCOUNT_ID or pass --account-id."
+            ) from exc
+
+    lst = client.get_or_create_ip_list(
+        account_id=resolved_account,
+        list_name=list_name,
+        description=description,
+        list_id=list_id,
+    )
+    target_id = lst["id"]
+    print(f"Syncing {len(items):,} items ({payload_bytes / 1024:,.1f} KB) to list '{lst['name']}' (id={target_id})...")
+    client.sync_items(resolved_account, target_id, items, batch_size=batch_size)
+
+    confirmed = client.get_list(resolved_account, target_id)
+    print(
+        f"SYNC COMPLETE: list='{confirmed['name']}' (id={confirmed['id']}), "
+        f"num_items={confirmed.get('num_items'):,}"
+    )
+    print(f"WAF rule expression: (ip.src in ${confirmed['name']} and not cf.client.bot)")
+    return confirmed
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Sync Cloudflare WAF Custom IP List CSV directly via the Cloudflare Lists API."
+    )
+    parser.add_argument(
+        "--csv",
+        type=Path,
+        default=Path(__file__).resolve().parent.parent / "output" / "cloudflare_us_ca_blocklist.csv",
+        help="Path to Cloudflare IP list CSV (default: ./output/cloudflare_us_ca_blocklist.csv)",
+    )
+    parser.add_argument(
+        "--account-id",
+        default=None,
+        help="Cloudflare Account ID (defaults to CLOUDFLARE_ACCOUNT_ID env var, or auto-discovered if token has read access)",
+    )
+    parser.add_argument(
+        "--token",
+        default=None,
+        help="Cloudflare API Token with Account Filter Lists Edit permission (defaults to CLOUDFLARE_API_TOKEN env var)",
+    )
+    parser.add_argument(
+        "--list-name",
+        default="us_ca_untrustworthy",
+        help="Target custom IP list name, ^[a-z0-9_]{1,50}$ (default: us_ca_untrustworthy)",
+    )
+    parser.add_argument(
+        "--list-id",
+        default=None,
+        help="Optional existing Cloudflare List UUID (if omitted, looks up or creates by --list-name)",
+    )
+    parser.add_argument(
+        "--description",
+        default="US & Canada untrustworthy/non-residential WAF blocklist",
+        help="List description when creating a new list (max 500 chars)",
+    )
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=0,
+        help="Items per request; 0 = single atomic PUT with automatic 413 fallback to 1,000-item chunks (default: 0)",
+    )
+    parser.add_argument(
+        "--no-comments",
+        action="store_true",
+        help="Omit comment strings to reduce JSON payload size",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Validate CSV and inspect payload metrics without calling the Cloudflare API",
+    )
+    parser.add_argument(
+        "--base-url",
+        default=DEFAULT_BASE_URL,
+        help=argparse.SUPPRESS,
+    )
+    parser.add_argument(
+        "--poll-interval",
+        type=float,
+        default=1.5,
+        help=argparse.SUPPRESS,
+    )
+
+    args = parser.parse_args()
+    try:
+        sync_csv_to_cloudflare(
+            csv_path=args.csv,
+            list_name=args.list_name,
+            account_id=args.account_id,
+            token=args.token,
+            list_id=args.list_id,
+            description=args.description,
+            batch_size=args.batch_size,
+            include_comments=not args.no_comments,
+            dry_run=args.dry_run,
+            base_url=args.base_url,
+            poll_interval=args.poll_interval,
+        )
+    except Exception as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
