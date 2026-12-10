@@ -1,0 +1,14 @@
+name: Auto-Assign Issue
+
+on:
+  issues:
+    types: [opened]
+
+permissions:
+  issues: write
+
+jobs:
+  assign:
+    uses: TitanHold/.github/.github/workflows/auto-assign-issue.yml@main
+    with:
+      assignees: adpaolucci
