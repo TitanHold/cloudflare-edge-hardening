@@ -76,6 +76,22 @@ Probes live endpoints after deployment to verify HTTP status codes, security hea
 
 ---
 
+## Ruleset Ownership: Full-Replace Writes and `--force`
+
+Cloudflare phase entrypoints are written with a full-replace `PUT`, so the toolkit is the single source of truth for every phase it manages:
+
+| Script | Phase entrypoint replaced | Scope |
+|---|---|---|
+| `sync_waf_rules.py` | `http_request_firewall_custom` | zone |
+| `apply_hardening.py` | `http_response_headers_transform`, `http_ratelimit`, `http_request_transform`, `http_config_settings` | zone |
+| `apply_hardening.py` | `http_request_redirect` (Bulk Redirects) | **whole account** |
+
+Every rule the toolkit writes carries a `ref` starting with `ceh_`. Before each `PUT`, the scripts read the live entrypoint. If it holds rules this toolkit did not create (no `ceh_` ref and no matching description), they **stop and list them** instead of silently deleting them. You can then add those rules to your config, delete them in the dashboard, or re-run with `--force` to replace them anyway. The account-level Bulk Redirects entrypoint is shared by every zone in the account, so check that list carefully before forcing.
+
+The first run after upgrading may list your own older rules (written before `ref` tagging existed). Rules whose description still matches are recognised automatically. Use `--force` once if a description has changed.
+
+`apply_hardening.py` updates Pages projects by PATCHing only `compatibility_date`. It never re-sends `env_vars`, so secret values are left untouched.
+
 ## Required Least-Privilege Cloudflare API Token Permissions
 
 Create a Custom Token under **My Profile -> API Tokens -> Create Custom Token**:

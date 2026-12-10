@@ -18,19 +18,39 @@ SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-from sync_cloudflare import CloudflareAPIError, CloudflareClient, DEFAULT_BASE_URL
+from sync_cloudflare import (  # noqa: E402
+    DEFAULT_BASE_URL,
+    CloudflareAPIError,
+    CloudflareClient,
+    guard_entrypoint_put,
+    tag_managed_rules,
+)
 
 ACCOUNT_HEX_RE = re.compile(r"^[0-9a-f]{32}$")
 PLACEHOLDER_ACCOUNT_ID = "0" * 32
 
 
 def _resolve_zone_ids(client: CloudflareClient, account_id: str, zone_names: list[str]) -> dict[str, str]:
-    resp = client.request("GET", f"/zones?account.id={account_id}&per_page=50")
-    found = {z["name"]: z["id"] for z in resp.get("result") or []}
+    found = client.list_account_zones(account_id)
     missing = [name for name in zone_names if name not in found]
     if missing:
         raise CloudflareAPIError(f"Zones not found in account {account_id}: {', '.join(missing)}")
     return found
+
+
+def _put_zone_entrypoint(
+    client: CloudflareClient,
+    zone_id: str,
+    phase: str,
+    payload: dict[str, Any],
+    ref_prefix: str,
+    force: bool,
+    label: str,
+) -> dict:
+    """Full-replace PUT of a zone phase entrypoint, refusing to delete unmanaged rules unless forced."""
+    payload = dict(payload, rules=tag_managed_rules(payload["rules"], ref_prefix))
+    guard_entrypoint_put(client, f"/zones/{zone_id}", phase, payload["rules"], force, label)
+    return client.request("PUT", f"/zones/{zone_id}/rulesets/phases/{phase}/entrypoint", payload=payload)["result"]
 
 
 def _apply_zone_settings(client: CloudflareClient, zone_id: str, settings: dict[str, Any]) -> list[str]:
@@ -57,7 +77,9 @@ def _apply_managed_headers(client: CloudflareClient, zone_id: str, mh_cfg: dict[
     return client.request("PATCH", f"/zones/{zone_id}/managed_headers", payload=payload)["result"]
 
 
-def _apply_response_headers(client: CloudflareClient, zone_id: str, headers_cfg: dict[str, str]) -> dict:
+def _apply_response_headers(
+    client: CloudflareClient, zone_id: str, headers_cfg: dict[str, str], force: bool = False, label: str = ""
+) -> dict:
     headers_param = {
         name: {"operation": "set", "value": str(val)}
         for name, val in headers_cfg.items()
@@ -75,14 +97,12 @@ def _apply_response_headers(client: CloudflareClient, zone_id: str, headers_cfg:
             }
         ],
     }
-    return client.request(
-        "PUT",
-        f"/zones/{zone_id}/rulesets/phases/http_response_headers_transform/entrypoint",
-        payload=payload,
-    )["result"]
+    return _put_zone_entrypoint(client, zone_id, "http_response_headers_transform", payload, "hdr", force, label)
 
 
-def _apply_rate_limit(client: CloudflareClient, zone_id: str, rl_cfg: dict[str, Any]) -> dict:
+def _apply_rate_limit(
+    client: CloudflareClient, zone_id: str, rl_cfg: dict[str, Any], force: bool = False, label: str = ""
+) -> dict:
     payload = {
         "name": "Zone Rate Limiting",
         "description": "Free-plan edge rate limit",
@@ -101,10 +121,12 @@ def _apply_rate_limit(client: CloudflareClient, zone_id: str, rl_cfg: dict[str, 
             }
         ],
     }
-    return client.request("PUT", f"/zones/{zone_id}/rulesets/phases/http_ratelimit/entrypoint", payload=payload)["result"]
+    return _put_zone_entrypoint(client, zone_id, "http_ratelimit", payload, "rl", force, label)
 
 
-def _apply_url_rewrites(client: CloudflareClient, zone_id: str, rewrites: list[dict[str, Any]]) -> dict:
+def _apply_url_rewrites(
+    client: CloudflareClient, zone_id: str, rewrites: list[dict[str, Any]], force: bool = False, label: str = ""
+) -> dict:
     rules = []
     for item in rewrites:
         host = item["host"]
@@ -127,14 +149,12 @@ def _apply_url_rewrites(client: CloudflareClient, zone_id: str, rewrites: list[d
             }
         )
     payload = {"name": "default", "description": "Subdomain path rewrites", "rules": rules}
-    return client.request(
-        "PUT",
-        f"/zones/{zone_id}/rulesets/phases/http_request_transform/entrypoint",
-        payload=payload,
-    )["result"]
+    return _put_zone_entrypoint(client, zone_id, "http_request_transform", payload, "rw", force, label)
 
 
-def _apply_rum_config_rule(client: CloudflareClient, zone_id: str, rum_cfg: dict[str, Any]) -> dict | None:
+def _apply_rum_config_rule(
+    client: CloudflareClient, zone_id: str, rum_cfg: dict[str, Any], force: bool = False, label: str = ""
+) -> dict | None:
     allowed_hosts = [h.strip() for h in rum_cfg.get("allow_auto_rum_hosts") or [] if h.strip()]
     if not allowed_hosts:
         return None
@@ -158,48 +178,54 @@ def _apply_rum_config_rule(client: CloudflareClient, zone_id: str, rum_cfg: dict
         ],
     }
     try:
-        return client.request(
-            "PUT",
-            f"/zones/{zone_id}/rulesets/phases/http_config_settings/entrypoint",
-            payload=payload,
-        )["result"]
+        return _put_zone_entrypoint(client, zone_id, "http_config_settings", payload, "cfg", force, label)
     except CloudflareAPIError as exc:
         if exc.status_code != 404:
             raise
-        create_payload = dict(payload, kind="zone", phase="http_config_settings")
+        create_payload = dict(payload, rules=tag_managed_rules(payload["rules"], "cfg"), kind="zone", phase="http_config_settings")
         return client.request("POST", f"/zones/{zone_id}/rulesets", payload=create_payload)["result"]
 
 
 def _apply_caa_records(client: CloudflareClient, zone_id: str, zone_name: str, desired: list[dict[str, str]]) -> int:
     existing_resp = client.request("GET", f"/zones/{zone_id}/dns_records?type=CAA&per_page=100")
-    existing_pairs: set[tuple[str, str]] = set()
+    # Key on (name, tag, value): the same CAA tag/value on the apex must not hide a
+    # missing record on a subdomain (or vice versa). Names are compared case-insensitively
+    # without a trailing dot, and "@" means the zone apex.
+    def _norm_name(name: str | None) -> str:
+        n = (name or zone_name).strip().rstrip(".").lower()
+        return zone_name.lower() if n in ("", "@") else n
+
+    existing_keys: set[tuple[str, str, str]] = set()
     for rec in existing_resp.get("result") or []:
         data = rec.get("data") or {}
         if "tag" in data and "value" in data:
-            existing_pairs.add((str(data["tag"]), str(data["value"])))
+            existing_keys.add((_norm_name(rec.get("name")), str(data["tag"]), str(data["value"])))
 
     created = 0
     for rec in desired:
         tag = str(rec["tag"])
         val = str(rec["value"])
-        if (tag, val) in existing_pairs:
+        name = _norm_name(rec.get("name"))
+        if (name, tag, val) in existing_keys:
             continue
         client.request(
             "POST",
             f"/zones/{zone_id}/dns_records",
             payload={
                 "type": "CAA",
-                "name": rec.get("name", zone_name),
+                "name": name,
                 "ttl": int(rec.get("ttl", 1)),
                 "data": {"flags": int(rec.get("flags", 0)), "tag": tag, "value": val},
             },
         )
-        existing_pairs.add((tag, val))
+        existing_keys.add((name, tag, val))
         created += 1
     return created
 
 
-def _apply_bulk_redirects(client: CloudflareClient, account_id: str, br_cfg: dict[str, Any]) -> dict:
+def _apply_bulk_redirects(
+    client: CloudflareClient, account_id: str, br_cfg: dict[str, Any], force: bool = False
+) -> dict:
     list_name = br_cfg.get("list_name", "pages_dev_redirects")
     description = br_cfg.get("description", "Redirect default hostnames to canonical custom domains")
     lists = client.request("GET", f"/accounts/{account_id}/rules/lists")["result"] or []
@@ -242,6 +268,12 @@ def _apply_bulk_redirects(client: CloudflareClient, account_id: str, br_cfg: dic
             }
         ],
     }
+    rs_payload["rules"] = tag_managed_rules(rs_payload["rules"], "bulkredir")
+    # This entrypoint is ACCOUNT-wide: a full-replace PUT deletes every Bulk Redirect rule in
+    # the account, across all zones, so refuse when it holds rules we did not create.
+    guard_entrypoint_put(
+        client, f"/accounts/{account_id}", "http_request_redirect", rs_payload["rules"], force, f"account {account_id}"
+    )
     try:
         ruleset = client.request(
             "PUT",
@@ -262,16 +294,18 @@ def _apply_pages_projects(client: CloudflareClient, account_id: str, projects: l
     for proj in projects:
         name = proj["name"]
         compat = proj["compatibility_date"]
-        cur = client.request("GET", f"/accounts/{account_id}/pages/projects/{name}")["result"]
-        dep_cfgs = cur.get("deployment_configs") or {}
-        prod = dict(dep_cfgs.get("production") or {})
-        prev = dict(dep_cfgs.get("preview") or {})
-        prod["compatibility_date"] = compat
-        prev["compatibility_date"] = compat
+        # PATCH only compatibility_date. Echoing the whole GET'd deployment_configs back
+        # would resend env_vars, and the API returns secret_text values masked/empty, which
+        # can blank or break secrets. The PATCH merges, so other settings are untouched.
         res = client.request(
             "PATCH",
             f"/accounts/{account_id}/pages/projects/{name}",
-            payload={"deployment_configs": {"production": prod, "preview": prev}},
+            payload={
+                "deployment_configs": {
+                    "production": {"compatibility_date": compat},
+                    "preview": {"compatibility_date": compat},
+                }
+            },
         )["result"]
         updated.append(
             {
@@ -290,6 +324,7 @@ def apply_hardening_config(
     dry_run: bool = False,
     base_url: str = DEFAULT_BASE_URL,
     poll_interval: float = 1.5,
+    force: bool = False,
 ) -> dict[str, Any]:
     zones_cfg = config.get("zones") or []
     br_cfg = config.get("bulk_redirects")
@@ -352,14 +387,14 @@ def apply_hardening_config(
         if z.get("managed_headers"):
             zres["managed_headers"] = _apply_managed_headers(client, zid, z["managed_headers"])
         if z.get("response_headers"):
-            zres["response_headers"] = _apply_response_headers(client, zid, z["response_headers"]).get("id")
+            zres["response_headers"] = _apply_response_headers(client, zid, z["response_headers"], force, zname).get("id")
         if z.get("rate_limit"):
-            zres["rate_limit"] = _apply_rate_limit(client, zid, z["rate_limit"]).get("id")
+            zres["rate_limit"] = _apply_rate_limit(client, zid, z["rate_limit"], force, zname).get("id")
         if z.get("url_rewrites"):
             zres["url_rewrites"] = len(z["url_rewrites"])
-            _apply_url_rewrites(client, zid, z["url_rewrites"])
+            _apply_url_rewrites(client, zid, z["url_rewrites"], force, zname)
         if z.get("rum_config_rule"):
-            res_rum = _apply_rum_config_rule(client, zid, z["rum_config_rule"])
+            res_rum = _apply_rum_config_rule(client, zid, z["rum_config_rule"], force, zname)
             zres["rum_config_rule"] = res_rum.get("id") if res_rum else None
         if z.get("caa_records"):
             zres["caa_created"] = _apply_caa_records(client, zid, zname, z["caa_records"])
@@ -367,7 +402,7 @@ def apply_hardening_config(
         print(f"HARDENED {zname} (zone_id={zid}): {json.dumps(zres)}")
 
     if br_cfg and br_cfg.get("redirects"):
-        report["bulk_redirects"] = _apply_bulk_redirects(client, resolved_acc, br_cfg)
+        report["bulk_redirects"] = _apply_bulk_redirects(client, resolved_acc, br_cfg, force)
         print(f"BULK REDIRECTS: {json.dumps(report['bulk_redirects'])}")
 
     if pages_cfg:
@@ -385,6 +420,11 @@ def main() -> int:
     parser.add_argument("--account-id", default=None, help="Cloudflare Account ID (overrides config / env var)")
     parser.add_argument("--token", default=None, help="Cloudflare API Token (defaults to CLOUDFLARE_API_TOKEN)")
     parser.add_argument("--dry-run", action="store_true", help="Print planned changes without calling Cloudflare API")
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Replace rulesets even if they hold rules this toolkit does not manage (those rules will be deleted)",
+    )
     parser.add_argument("--base-url", default=DEFAULT_BASE_URL, help=argparse.SUPPRESS)
     args = parser.parse_args()
 
@@ -398,6 +438,7 @@ def main() -> int:
             token=args.token,
             dry_run=args.dry_run,
             base_url=args.base_url,
+            force=args.force,
         )
     except Exception as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

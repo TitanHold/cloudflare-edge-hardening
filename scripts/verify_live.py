@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import socket
 import sys
 import time
 import urllib.error
@@ -53,6 +54,11 @@ def fetch_http(
     except urllib.error.HTTPError as exc:
         hdrs = {k.lower(): v for k, v in exc.headers.items()}
         return exc.code, hdrs, exc.read().decode("utf-8", errors="replace")
+    except (urllib.error.URLError, socket.timeout, TimeoutError, ConnectionError) as exc:
+        # Unreachable host, DNS failure or timeout: report status 0 so this check fails
+        # but the remaining hosts are still verified.
+        reason = getattr(exc, "reason", exc)
+        return 0, {}, f"network error: {reason}"
 
 
 def verify_live(

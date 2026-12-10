@@ -6,6 +6,7 @@ sync_waf_rules, and apply_hardening.
 
 from __future__ import annotations
 
+import copy
 import http.server
 import json
 import sys
@@ -13,6 +14,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = ROOT_DIR / "scripts"
@@ -21,6 +23,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 import apply_hardening as ah
 import build_blocklist as bb
+import sync_cloudflare as sc
 import sync_waf_rules as swr
 
 
@@ -35,7 +38,13 @@ class MockHardeningState:
             "example-site": {
                 "name": "example-site",
                 "deployment_configs": {
-                    "production": {"compatibility_date": "2025-01-01", "env_vars": {"KEEP_ME": {"value": "yes"}}},
+                    "production": {
+                        "compatibility_date": "2025-01-01",
+                        "env_vars": {
+                            "KEEP_ME": {"type": "plain_text", "value": "yes"},
+                            "API_SECRET": {"type": "secret_text", "value": "s3cr3t-real-value"},
+                        },
+                    },
                     "preview": {"compatibility_date": "2025-01-01"},
                 },
             },
@@ -52,6 +61,36 @@ class MockHardeningState:
             "zone_app_002": [],
         }
         self.has_config_ruleset: set[str] = set()
+        # Live phase entrypoints keyed by "<scope path>|<phase>", e.g. "/zones/zone_example_001|http_ratelimit"
+        self.entrypoints: dict[str, dict] = {}
+        self.zones = [
+            {"id": "zone_example_001", "name": "example.com"},
+            {"id": "zone_app_002", "name": "app.example.com"},
+        ]
+        self.zones_per_page: int | None = None  # set to force pagination of GET /zones
+
+
+def _masked_project(project: dict) -> dict:
+    """Mimic the Pages API: secret_text env var values are never returned by GET."""
+    out = copy.deepcopy(project)
+    for env in (out.get("deployment_configs") or {}).values():
+        for var in (env.get("env_vars") or {}).values():
+            if var.get("type") == "secret_text":
+                var["value"] = ""
+    return out
+
+
+def _merge_deployment_configs(current: dict, patch: dict) -> dict:
+    """Mimic the Pages API PATCH: per-environment keys merge; env_vars merge by name."""
+    merged = copy.deepcopy(current)
+    for env_name, env_patch in (patch or {}).items():
+        env = merged.setdefault(env_name, {})
+        for key, val in env_patch.items():
+            if key == "env_vars" and isinstance(val, dict):
+                env.setdefault("env_vars", {}).update(copy.deepcopy(val))
+            else:
+                env[key] = copy.deepcopy(val)
+    return merged
 
 
 def make_mock_handler(state: MockHardeningState):
@@ -73,22 +112,34 @@ def make_mock_handler(state: MockHardeningState):
             return json.loads(raw.decode("utf-8")) if raw else None
 
         def do_GET(self) -> None:
-            path = self.path.split("?", 1)[0]
+            split = urlsplit(self.path)
+            path = split.path
+            query = parse_qs(split.query)
             with state.lock:
                 state.calls.append(("GET", path, None))
                 if path == "/zones":
+                    zones = state.zones
+                    per_page = state.zones_per_page or len(zones) or 1
+                    page = int((query.get("page") or ["1"])[0])
+                    total_pages = max(1, (len(zones) + per_page - 1) // per_page)
+                    chunk = zones[(page - 1) * per_page : page * per_page]
                     self._send_json(
                         200,
                         {
                             "success": True,
-                            "result": [
-                                {"id": "zone_example_001", "name": "example.com"},
-                                {"id": "zone_app_002", "name": "app.example.com"},
-                            ],
+                            "result": chunk,
+                            "result_info": {"page": page, "per_page": per_page, "total_pages": total_pages, "total_count": len(zones)},
                         },
                     )
                     return
                 parts = path.strip("/").split("/")
+                if len(parts) == 6 and parts[2:4] == ["rulesets", "phases"] and parts[5] == "entrypoint":
+                    key = f"/{parts[0]}/{parts[1]}|{parts[4]}"
+                    if key in state.entrypoints:
+                        self._send_json(200, {"success": True, "result": state.entrypoints[key]})
+                    else:
+                        self._send_json(404, {"success": False, "errors": [{"code": 10003, "message": "No entrypoint"}]})
+                    return
                 if len(parts) == 3 and parts[0] == "zones" and parts[2] == "dns_records":
                     zid = parts[1]
                     self._send_json(200, {"success": True, "result": state.caa_records.get(zid, [])})
@@ -104,7 +155,7 @@ def make_mock_handler(state: MockHardeningState):
                     return
                 if len(parts) == 5 and parts[0] == "accounts" and parts[2:4] == ["pages", "projects"]:
                     pname = parts[4]
-                    self._send_json(200, {"success": True, "result": state.pages[pname]})
+                    self._send_json(200, {"success": True, "result": _masked_project(state.pages[pname])})
                     return
             self._send_json(404, {"success": False, "errors": [{"message": f"Unhandled GET {path}"}]})
 
@@ -122,8 +173,10 @@ def make_mock_handler(state: MockHardeningState):
                     return
                 if len(parts) == 5 and parts[0] == "accounts" and parts[2:4] == ["pages", "projects"]:
                     pname = parts[4]
-                    state.pages[pname]["deployment_configs"] = body["deployment_configs"]
-                    self._send_json(200, {"success": True, "result": state.pages[pname]})
+                    state.pages[pname]["deployment_configs"] = _merge_deployment_configs(
+                        state.pages[pname]["deployment_configs"], body["deployment_configs"]
+                    )
+                    self._send_json(200, {"success": True, "result": _masked_project(state.pages[pname])})
                     return
             self._send_json(404, {"success": False, "errors": [{"message": f"Unhandled PATCH {path}"}]})
 
@@ -142,7 +195,9 @@ def make_mock_handler(state: MockHardeningState):
                         self._send_json(404, {"success": False, "errors": [{"code": 10003, "message": "No entrypoint"}]})
                         return
                     rules = [dict(r, id=f"rule_{phase}_{i}", enabled=r.get("enabled", True)) for i, r in enumerate(body.get("rules", []), 1)]
-                    self._send_json(200, {"success": True, "result": {"id": f"rs_{phase}_{zid}", "rules": rules}})
+                    result = {"id": f"rs_{phase}_{zid}", "rules": rules}
+                    state.entrypoints[f"/zones/{zid}|{phase}"] = result
+                    self._send_json(200, {"success": True, "result": result})
                     return
                 if len(parts) == 6 and parts[2:4] == ["rules", "lists"] and parts[5] == "items":
                     state.op_counter += 1
@@ -151,7 +206,9 @@ def make_mock_handler(state: MockHardeningState):
                     self._send_json(200, {"success": True, "result": {"operation_id": op_id}})
                     return
                 if len(parts) == 6 and parts[0] == "accounts" and parts[2:4] == ["rulesets", "phases"] and parts[5] == "entrypoint":
-                    self._send_json(200, {"success": True, "result": {"id": "rs_acc_redirect", "rules": body.get("rules", [])}})
+                    result = {"id": "rs_acc_redirect", "rules": body.get("rules", [])}
+                    state.entrypoints[f"/accounts/{parts[1]}|{parts[4]}"] = result
+                    self._send_json(200, {"success": True, "result": result})
                     return
             self._send_json(404, {"success": False, "errors": [{"message": f"Unhandled PUT {path}"}]})
 
@@ -270,10 +327,21 @@ class TestApplyHardening(unittest.TestCase):
             self.assertEqual(res["zones"]["app.example.com"]["caa_created"], 5)
             self.assertEqual(res["bulk_redirects"]["redirect_count"], 2)
 
-            # Confirm Pages compatibility_date updated while env_vars preserved
+            # Confirm Pages compatibility_date updated while env_vars (incl. secrets) preserved
             prod_cfg = state.pages["example-site"]["deployment_configs"]["production"]
             self.assertEqual(prod_cfg["compatibility_date"], "2026-11-22")
-            self.assertEqual(prod_cfg["env_vars"], {"KEEP_ME": {"value": "yes"}})
+            self.assertEqual(prod_cfg["env_vars"]["KEEP_ME"]["value"], "yes")
+            self.assertEqual(prod_cfg["env_vars"]["API_SECRET"]["value"], "s3cr3t-real-value")
+            pages_patches = [c for c in state.calls if c[0] == "PATCH" and "/pages/projects/" in c[1]]
+            for _, _, body in pages_patches:
+                for env in body["deployment_configs"].values():
+                    self.assertEqual(set(env), {"compatibility_date"})
+
+            # Every managed rule carries a toolkit ref so later runs can tell it from dashboard rules
+            for key, rs in state.entrypoints.items():
+                for rule in rs["rules"]:
+                    self.assertTrue(rule.get("ref", "").startswith("ceh_"), f"{key} rule missing ceh_ ref")
+
 
             # Confirm http_config_settings POST fallback executed for app.example.com
             cfg_posts = [c for c in state.calls if c[0] == "POST" and c[1] == "/zones/zone_app_002/rulesets"]
@@ -289,6 +357,15 @@ class TestApplyHardening(unittest.TestCase):
             rw_puts = [c for c in state.calls if c[0] == "PUT" and "http_request_transform" in c[1]]
             self.assertEqual(len(rw_puts), 1)
             self.assertIn('"/llms.txt"', rw_puts[0][2]["rules"][0]["expression"])
+
+            # A second run is idempotent: the guard sees only toolkit-managed rules
+            ah.apply_hardening_config(
+                cfg,
+                account_id="1234567890abcdef1234567890abcdef",
+                token="cf_test_token_123456",
+                base_url=f"http://127.0.0.1:{server.server_address[1]}",
+                poll_interval=0.01,
+            )
         finally:
             server.shutdown()
             server.server_close()
