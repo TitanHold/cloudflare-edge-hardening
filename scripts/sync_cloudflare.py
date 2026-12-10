@@ -11,6 +11,7 @@ import ipaddress
 import json
 import os
 import re
+import socket
 import sys
 import time
 import urllib.error
@@ -20,6 +21,19 @@ from pathlib import Path
 LIST_NAME_RE = re.compile(r"^[a-z0-9_]{1,50}$")
 DEFAULT_BASE_URL = "https://api.cloudflare.com/client/v4"
 RETRY_BACKOFFS = (2, 4, 8, 16, 30)
+RETRYABLE_STATUS = {429, 500, 502, 503, 504}
+IDEMPOTENT_METHODS = {"GET", "HEAD", "PUT", "PATCH", "DELETE"}
+MAX_RETRY_AFTER_S = 120.0
+
+
+def _retry_after_seconds(header_value: str | None, default: float) -> float:
+    """Parse a numeric Retry-After header (seconds), capped; fall back to default."""
+    if header_value:
+        try:
+            return min(max(float(header_value.strip()), 0.0), MAX_RETRY_AFTER_S)
+        except ValueError:
+            pass
+    return default
 
 
 class CloudflareAPIError(RuntimeError):
@@ -52,8 +66,11 @@ def load_csv_items(csv_path: Path, include_comments: bool = True) -> list[dict[s
         if idx == 1 and ip_str.lower() in ("ip", "value", "cidr"):
             continue
 
-        # Validate IP/CIDR syntax
-        ipaddress.ip_network(ip_str, strict=False)
+        # Validate IP/CIDR syntax and normalise host bits (e.g. 10.0.0.5/24 -> 10.0.0.0/24),
+        # because the Lists API rejects CIDRs with host bits set.
+        net = ipaddress.ip_network(ip_str, strict=False)
+        max_prefix = 32 if net.version == 4 else 128
+        ip_str = str(net.network_address) if net.prefixlen == max_prefix else str(net)
         if ip_str in seen:
             continue
         seen.add(ip_str)
@@ -101,7 +118,12 @@ class CloudflareClient:
             "User-Agent": "Cloudflare-US-CA-Blocklist-Sync/1.0",
         }
 
+        # 429 is always safe to retry (the request was not processed). 5xx responses and
+        # network errors/timeouts are retried only for idempotent methods, so a POST that
+        # may have succeeded server-side is never sent twice.
+        idempotent = method.upper() in IDEMPOTENT_METHODS
         for attempt in range(len(RETRY_BACKOFFS) + 1):
+            can_retry = attempt < len(RETRY_BACKOFFS)
             req = urllib.request.Request(url, data=body, headers=headers, method=method)
             try:
                 with urllib.request.urlopen(req, timeout=self.timeout) as resp:
@@ -114,19 +136,48 @@ class CloudflareClient:
                     return data
             except urllib.error.HTTPError as exc:
                 err_body = exc.read().decode("utf-8", "ignore")
-                if exc.code == 429 and attempt < len(RETRY_BACKOFFS):
-                    wait_s = RETRY_BACKOFFS[attempt]
-                    print(f"  [429 rate-limited] Waiting {wait_s}s before retry ({attempt + 1}/{len(RETRY_BACKOFFS)})...")
+                retryable = exc.code == 429 or (idempotent and exc.code in RETRYABLE_STATUS)
+                if retryable and can_retry:
+                    wait_s = _retry_after_seconds(exc.headers.get("Retry-After") if exc.headers else None, RETRY_BACKOFFS[attempt])
+                    print(f"  [HTTP {exc.code}] Waiting {wait_s:g}s before retry ({attempt + 1}/{len(RETRY_BACKOFFS)})...")
                     time.sleep(wait_s)
                     continue
                 raise CloudflareAPIError(
                     f"HTTP {exc.code} on {method} {path}: {err_body}",
                     status_code=exc.code,
                 ) from exc
-            except urllib.error.URLError as exc:
+            except (urllib.error.URLError, socket.timeout, TimeoutError, ConnectionError) as exc:
+                if idempotent and can_retry:
+                    wait_s = RETRY_BACKOFFS[attempt]
+                    print(f"  [network error: {exc}] Waiting {wait_s:g}s before retry ({attempt + 1}/{len(RETRY_BACKOFFS)})...")
+                    time.sleep(wait_s)
+                    continue
                 raise CloudflareAPIError(f"Network error on {method} {path}: {exc}") from exc
 
         raise CloudflareAPIError(f"Exhausted retries on {method} {path}")
+
+    def list_account_zones(self, account_id: str, per_page: int = 50) -> dict[str, str]:
+        """Return {zone_name: zone_id} for every zone in the account, following pagination."""
+        found: dict[str, str] = {}
+        page = 1
+        while True:
+            resp = self.request("GET", f"/zones?account.id={account_id}&per_page={per_page}&page={page}")
+            for z in resp.get("result") or []:
+                found[z["name"]] = z["id"]
+            info = resp.get("result_info") or {}
+            total_pages = int(info.get("total_pages") or 1)
+            if page >= total_pages or not resp.get("result"):
+                return found
+            page += 1
+
+    def get_phase_entrypoint(self, scope_path: str, phase: str) -> dict | None:
+        """GET a phase entrypoint ruleset, or None if it does not exist yet (404)."""
+        try:
+            return self.request("GET", f"{scope_path}/rulesets/phases/{phase}/entrypoint")["result"]
+        except CloudflareAPIError as exc:
+            if exc.status_code == 404:
+                return None
+            raise
 
     def discover_account_id(self) -> str:
         resp = self.request("GET", "/accounts?per_page=50")
@@ -216,19 +267,92 @@ class CloudflareClient:
                     raise
 
         total_batches = (len(items) + batch_size - 1) // batch_size
+        uploaded = 0
         for i in range(0, len(items), batch_size):
             chunk = items[i : i + batch_size]
             batch_num = i // batch_size + 1
+            # Batch 1 replaces the list (PUT); later batches append (POST). If a later batch
+            # fails, the live list only holds what was uploaded so far, so say so loudly.
             method = "PUT" if i == 0 else "POST"
-            resp = self.request(method, f"/accounts/{account_id}/rules/lists/{list_id}/items", payload=chunk)
-            op_id = resp["result"]["operation_id"]
-            print(
-                f"  Batch {batch_num}/{total_batches} ({method}, {len(chunk):,} items, op={op_id})..."
-            )
-            self.wait_bulk_operation(account_id, op_id)
+            try:
+                resp = self.request(method, f"/accounts/{account_id}/rules/lists/{list_id}/items", payload=chunk)
+                op_id = resp["result"]["operation_id"]
+                print(
+                    f"  Batch {batch_num}/{total_batches} ({method}, {len(chunk):,} items, op={op_id})..."
+                )
+                self.wait_bulk_operation(account_id, op_id)
+            except CloudflareAPIError as exc:
+                if uploaded:
+                    raise CloudflareAPIError(
+                        f"Chunked upload failed at batch {batch_num}/{total_batches}: the live list now holds only "
+                        f"{uploaded:,} of {len(items):,} items. Re-run the sync to restore the full list. Cause: {exc}",
+                        status_code=exc.status_code,
+                    ) from exc
+                raise
+            uploaded += len(chunk)
 
     def get_list(self, account_id: str, list_id: str) -> dict:
         return self.request("GET", f"/accounts/{account_id}/rules/lists/{list_id}")["result"]
+
+
+MANAGED_REF_PREFIX = "ceh_"
+
+
+class UnmanagedRulesError(CloudflareAPIError):
+    """Raised when a full-replace PUT would delete rules this toolkit does not manage."""
+
+
+def tag_managed_rules(rules: list[dict], ref_prefix: str) -> list[dict]:
+    """Give each rule a stable `ref` so later runs can tell toolkit rules from dashboard rules."""
+    tagged = []
+    for idx, rule in enumerate(rules, 1):
+        r = dict(rule)
+        r.setdefault("ref", f"{MANAGED_REF_PREFIX}{ref_prefix}_{idx}")
+        tagged.append(r)
+    return tagged
+
+
+def find_unmanaged_rules(existing: dict | None, desired_rules: list[dict]) -> list[dict]:
+    """Rules in the live entrypoint that a full-replace PUT of desired_rules would delete
+    and that were not created by this toolkit (no ceh_ ref and no matching description)."""
+    if not existing:
+        return []
+    desired_desc = {r.get("description") for r in desired_rules if r.get("description")}
+    unmanaged = []
+    for rule in existing.get("rules") or []:
+        ref = rule.get("ref") or ""
+        if ref.startswith(MANAGED_REF_PREFIX):
+            continue
+        if rule.get("description") in desired_desc:
+            continue
+        unmanaged.append(rule)
+    return unmanaged
+
+
+def guard_entrypoint_put(
+    client: "CloudflareClient",
+    scope_path: str,
+    phase: str,
+    desired_rules: list[dict],
+    force: bool,
+    label: str,
+) -> None:
+    """Refuse a full-replace entrypoint PUT that would silently delete unmanaged rules,
+    unless force=True. Prints what would be removed either way."""
+    existing = client.get_phase_entrypoint(scope_path, phase)
+    unmanaged = find_unmanaged_rules(existing, desired_rules)
+    if not unmanaged:
+        return
+    lines = "\n".join(
+        f"    - id={r.get('id')} action={r.get('action')} description={r.get('description')!r}" for r in unmanaged
+    )
+    if force:
+        print(f"  [--force] {label}: replacing {phase} will DELETE {len(unmanaged)} rule(s) not managed by this toolkit:\n{lines}")
+        return
+    raise UnmanagedRulesError(
+        f"{label}: {phase} has {len(unmanaged)} rule(s) not managed by this toolkit that a full-replace PUT "
+        f"would delete:\n{lines}\nAdd them to your config, delete them in the dashboard, or re-run with --force."
+    )
 
 
 def sync_csv_to_cloudflare(
@@ -296,9 +420,11 @@ def sync_csv_to_cloudflare(
     client.sync_items(resolved_account, target_id, items, batch_size=batch_size)
 
     confirmed = client.get_list(resolved_account, target_id)
+    num_items = confirmed.get("num_items")
+    num_items_str = f"{num_items:,}" if isinstance(num_items, int) else "unknown"
     print(
         f"SYNC COMPLETE: list='{confirmed['name']}' (id={confirmed['id']}), "
-        f"num_items={confirmed.get('num_items'):,}"
+        f"num_items={num_items_str}"
     )
     print(f"WAF rule expression: (ip.src in ${confirmed['name']} and not cf.client.bot)")
     return confirmed

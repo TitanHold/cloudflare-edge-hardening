@@ -554,7 +554,9 @@ def build_waf_rules_bundle(
     for zname, rules in zones.items():
         for i, rule in enumerate(rules, 1):
             elen = len(rule["expression"])
-            assert elen < 4096, f"{zname} rule {i} exceeds 4096 chars ({elen})"
+            if elen >= 4096:
+                # Explicit check (not assert) so it still runs under `python -O`.
+                raise ValueError(f"{zname} rule {i} expression is {elen} chars; Cloudflare's limit is < 4096")
 
     return {
         "generated_utc": generated_utc,

@@ -10,11 +10,20 @@ import argparse
 import json
 import os
 import sys
-import urllib.error
-import urllib.request
 from pathlib import Path
 
-DEFAULT_BASE_URL = "https://api.cloudflare.com/client/v4"
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from sync_cloudflare import (  # noqa: E402
+    DEFAULT_BASE_URL,
+    CloudflareClient,
+    guard_entrypoint_put,
+    tag_managed_rules,
+)
+
+WAF_PHASE = "http_request_firewall_custom"
 
 
 def cf_request(
@@ -24,27 +33,8 @@ def cf_request(
     payload: object | None = None,
     base_url: str = DEFAULT_BASE_URL,
 ) -> dict:
-    url = f"{base_url.rstrip('/')}{path}"
-    body = json.dumps(payload).encode("utf-8") if payload is not None else None
-    req = urllib.request.Request(
-        url,
-        data=body,
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Content-Type": "application/json",
-            "User-Agent": "Cloudflare-Edge-Hardening-WAF-Sync/1.0",
-        },
-        method=method,
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        err_body = exc.read().decode("utf-8", "ignore")
-        raise RuntimeError(f"HTTP {exc.code} on {method} {path}: {err_body}") from exc
-    if not data.get("success", False):
-        raise RuntimeError(f"Cloudflare API {method} {path} failed: {data.get('errors')}")
-    return data
+    """Single Cloudflare API call with the shared client's retry/backoff handling."""
+    return CloudflareClient(token=token, base_url=base_url, timeout=30).request(method, path, payload=payload)
 
 
 def resolve_target_zones(
@@ -76,6 +66,7 @@ def sync_waf_rules(
     token: str | None = None,
     dry_run: bool = False,
     base_url: str = DEFAULT_BASE_URL,
+    force: bool = False,
 ) -> dict[str, list[dict]]:
     if not bundle_path.exists():
         raise FileNotFoundError(f"WAF bundle not found: {bundle_path}")
@@ -96,6 +87,8 @@ def sync_waf_rules(
                 f"Neither {zname!r} nor 'default' profile present in {bundle_path} (available: {list(zones_cfg)})"
             )
 
+        if not rules:
+            raise ValueError(f"Zone {zname} ({profile_name}) has no rules; refusing to wipe its WAF custom rules")
         if len(rules) > 5:
             raise ValueError(f"Zone {zname} ({profile_name}) has {len(rules)} rules (exceeds Free-plan cap of 5)")
         for idx, r in enumerate(rules, 1):
@@ -122,29 +115,25 @@ def sync_waf_rules(
     if not resolved_account:
         raise ValueError("Missing CLOUDFLARE_ACCOUNT_ID or --account-id")
 
-    zones_resp = cf_request(
-        resolved_token,
-        "GET",
-        f"/zones?account.id={resolved_account}&per_page=50",
-        base_url=base_url,
-    )
-    zone_id_map = {z["name"]: z["id"] for z in zones_resp.get("result") or []}
+    client = CloudflareClient(token=resolved_token, base_url=base_url, timeout=30)
+    zone_id_map = client.list_account_zones(resolved_account)
 
     deployed: dict[str, list[dict]] = {}
     for zname, (profile_name, rules) in resolved_rules.items():
         if zname not in zone_id_map:
             raise RuntimeError(f"Zone {zname!r} not found in account {resolved_account}")
         zid = zone_id_map[zname]
+        managed_rules = tag_managed_rules(rules, "waf")
+        # A full-replace PUT deletes every rule in the phase, including dashboard-made ones.
+        guard_entrypoint_put(client, f"/zones/{zid}", WAF_PHASE, managed_rules, force, zname)
         payload = {
             "name": "default",
-            "rules": rules,
+            "rules": managed_rules,
         }
-        res = cf_request(
-            resolved_token,
+        res = client.request(
             "PUT",
-            f"/zones/{zid}/rulesets/phases/http_request_firewall_custom/entrypoint",
+            f"/zones/{zid}/rulesets/phases/{WAF_PHASE}/entrypoint",
             payload=payload,
-            base_url=base_url,
         )
         rules_out = (res.get("result") or {}).get("rules") or []
         deployed[zname] = rules_out
@@ -180,6 +169,11 @@ def main() -> int:
     parser.add_argument("--account-id", default=None, help="Cloudflare Account ID")
     parser.add_argument("--token", default=None, help="Cloudflare API Token")
     parser.add_argument("--dry-run", action="store_true", help="Validate bundle without calling Cloudflare API")
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Replace the WAF custom ruleset even if it holds rules this toolkit does not manage (they will be deleted)",
+    )
     args = parser.parse_args()
 
     try:
@@ -190,6 +184,7 @@ def main() -> int:
             account_id=args.account_id,
             token=args.token,
             dry_run=args.dry_run,
+            force=args.force,
         )
     except Exception as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
