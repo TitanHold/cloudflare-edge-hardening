@@ -1,5 +1,8 @@
 # Cloudflare Edge Hardening Toolkit
 
+> [!WARNING]
+> **Status: Alpha — Active Development, Not Ready for Public Use.** `cloudflare-edge-hardening` is in an early Alpha stage and under active development; APIs, interfaces, and formats may change without notice and it is not yet ready for production or public use. Beta builds are planned for Q1 2027.
+
 A zero-dependency Python 3 suite to harden, optimize, and verify Cloudflare **Free-plan** zones and Cloudflare Pages deployments via the Cloudflare v4 API, paired with a daily-refreshable **5-rule Zero-Gap WAF stack** and an **ASN-deduplicated `< 10,000`-entry IP threat list**.
 
 No third-party Python packages are required — everything runs on the Python 3.10+ standard library.
