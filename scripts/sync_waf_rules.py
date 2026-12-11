@@ -19,6 +19,8 @@ if str(SCRIPTS_DIR) not in sys.path:
 from sync_cloudflare import (  # noqa: E402
     DEFAULT_BASE_URL,
     CloudflareClient,
+    UnmanagedRulesError,
+    find_unmanaged_rules,
     guard_entrypoint_put,
     tag_managed_rules,
 )
@@ -67,6 +69,7 @@ def sync_waf_rules(
     dry_run: bool = False,
     base_url: str = DEFAULT_BASE_URL,
     force: bool = False,
+    check_live: bool = False,
 ) -> dict[str, list[dict]]:
     if not bundle_path.exists():
         raise FileNotFoundError(f"WAF bundle not found: {bundle_path}")
@@ -97,7 +100,7 @@ def sync_waf_rules(
                 raise ValueError(f"{zname} ({profile_name}) rule #{idx} expression length {elen} >= 4096 limit")
         resolved_rules[zname] = (profile_name, rules)
 
-    if dry_run:
+    if dry_run or check_live:
         print(
             f"DRY RUN: {bundle_path} (generated {bundle.get('generated_utc')}, "
             f"Rule 3 ASNs={bundle.get('rule3_asn_count')})"
@@ -106,6 +109,29 @@ def sync_waf_rules(
             print(f"  Zone: {zname} (profile={profile_name}, {len(rules)} rules)")
             for idx, r in enumerate(rules, 1):
                 print(f"    [{idx}] action={r['action']:17s} len={len(r['expression']):4d} | {r['description']}")
+        if check_live:
+            resolved_token = (token or os.environ.get("CLOUDFLARE_API_TOKEN", "")).strip()
+            resolved_account = (account_id or os.environ.get("CLOUDFLARE_ACCOUNT_ID", "")).strip()
+            if not resolved_token:
+                raise ValueError("Missing CLOUDFLARE_API_TOKEN or --token for --check-live")
+            if not resolved_account:
+                raise ValueError("Missing CLOUDFLARE_ACCOUNT_ID or --account-id for --check-live")
+            client = CloudflareClient(token=resolved_token, base_url=base_url, timeout=30)
+            zone_id_map = client.list_account_zones(resolved_account)
+            findings: list[str] = []
+            for zname, (_, rules) in resolved_rules.items():
+                if zname not in zone_id_map:
+                    raise RuntimeError(f"Zone {zname!r} not found in account {resolved_account}")
+                existing = client.get_phase_entrypoint(f"/zones/{zone_id_map[zname]}", WAF_PHASE)
+                unmanaged = find_unmanaged_rules(existing, tag_managed_rules(rules, "waf"))
+                if unmanaged:
+                    findings.append(zname)
+                    print(f"  [UNMANAGED] {zname} ({WAF_PHASE}): {len(unmanaged)} rule(s):")
+                    for r in unmanaged:
+                        print(f"    - id={r.get('id')} action={r.get('action')} description={r.get('description')!r}")
+            if findings and not force:
+                raise UnmanagedRulesError(f"Live WAF preflight found unmanaged rules in zone(s): {', '.join(findings)}")
+            print("  Live WAF preflight OK: 0 unmanaged custom WAF rules.")
         return {z: rules for z, (_, rules) in resolved_rules.items()}
 
     resolved_token = token or os.environ.get("CLOUDFLARE_API_TOKEN", "").strip()
@@ -170,6 +196,11 @@ def main() -> int:
     parser.add_argument("--token", default=None, help="Cloudflare API Token")
     parser.add_argument("--dry-run", action="store_true", help="Validate bundle without calling Cloudflare API")
     parser.add_argument(
+        "--check-live",
+        action="store_true",
+        help="Read-only live preflight (GET only): inspect live custom WAF rules and report unmanaged rules without mutating Cloudflare",
+    )
+    parser.add_argument(
         "--force",
         action="store_true",
         help="Replace the WAF custom ruleset even if it holds rules this toolkit does not manage (they will be deleted)",
@@ -185,6 +216,7 @@ def main() -> int:
             token=args.token,
             dry_run=args.dry_run,
             force=args.force,
+            check_live=args.check_live,
         )
     except Exception as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

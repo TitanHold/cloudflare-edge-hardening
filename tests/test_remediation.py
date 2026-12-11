@@ -109,6 +109,48 @@ class TestUnmanagedRuleGuard(MockServerCase):
         self.assertEqual(sc.find_unmanaged_rules(existing, desired), [])
         self.assertEqual(sc.find_unmanaged_rules(None, desired), [])
 
+    def test_check_live_preflight_is_get_only_and_reports_unmanaged(self) -> None:
+        self.state.entrypoints["/zones/zone_example_001|http_ratelimit"] = {
+            "id": "rs_rl",
+            "rules": [{"id": "dash_rl", "action": "block", "description": "Custom dashboard rate limit"}],
+        }
+        self.state.entrypoints[f"/accounts/{ACCOUNT}|http_request_redirect"] = {
+            "id": "rs_acc",
+            "rules": [{"id": "other_br", "action": "redirect", "description": "Other zone redirects"}],
+        }
+        cfg = {
+            "zones": [{"name": "example.com", "settings": {"ssl": "strict"}, "rate_limit": {"requests_per_period": 100}}],
+            "bulk_redirects": {
+                "redirects": [{"source_url": "example-site.pages.dev/", "target_url": "https://example.com/"}]
+            },
+        }
+        with self.assertRaises(sc.UnmanagedRulesError) as ctx:
+            ah.apply_hardening_config(
+                cfg, account_id=ACCOUNT, token=TOKEN, dry_run=True, check_live=True, base_url=self.base_url
+            )
+        self.assertIn("example.com:http_ratelimit", str(ctx.exception))
+        self.assertIn("account:http_request_redirect", str(ctx.exception))
+        # Must never issue non-GET mutations during --check-live
+        self.assertTrue(all(c[0] == "GET" for c in self.state.calls), self.state.calls)
+
+        with tempfile.TemporaryDirectory() as td:
+            bundle_path = Path(td) / "waf.json"
+            bundle_path.write_text(
+                json.dumps({"zones": {"default": [{"action": "block", "expression": "true", "description": "R1"}]}}),
+                encoding="utf-8",
+            )
+            self.state.entrypoints["/zones/zone_example_001|http_request_firewall_custom"] = {
+                "id": "rs_waf",
+                "rules": [{"id": "dash_w1", "action": "skip", "description": "Office allow"}],
+            }
+            self.state.calls.clear()
+            with self.assertRaises(sc.UnmanagedRulesError):
+                swr.sync_waf_rules(
+                    bundle_path, ["example.com"], account_id=ACCOUNT, token=TOKEN,
+                    dry_run=True, check_live=True, base_url=self.base_url,
+                )
+            self.assertTrue(all(c[0] == "GET" for c in self.state.calls), self.state.calls)
+
 
 class TestZonePagination(MockServerCase):
     def test_list_account_zones_follows_pages(self) -> None:

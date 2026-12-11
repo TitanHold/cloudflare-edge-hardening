@@ -22,6 +22,8 @@ from sync_cloudflare import (  # noqa: E402
     DEFAULT_BASE_URL,
     CloudflareAPIError,
     CloudflareClient,
+    UnmanagedRulesError,
+    find_unmanaged_rules,
     guard_entrypoint_put,
     tag_managed_rules,
 )
@@ -317,6 +319,81 @@ def _apply_pages_projects(client: CloudflareClient, account_id: str, projects: l
     return updated
 
 
+def _desired_zone_phase_rules(z: dict[str, Any]) -> list[tuple[str, list[dict[str, Any]]]]:
+    """Return (phase, tagged_desired_rules) pairs that apply_hardening_config would full-replace on a zone."""
+    phases: list[tuple[str, list[dict[str, Any]]]] = []
+    if z.get("response_headers"):
+        headers_cfg = z["response_headers"]
+        phases.append(
+            (
+                "http_response_headers_transform",
+                tag_managed_rules([{"description": f"Set {', '.join(headers_cfg)}"}], "hdr"),
+            )
+        )
+    if z.get("rate_limit"):
+        rl_cfg = z["rate_limit"]
+        phases.append(
+            (
+                "http_ratelimit",
+                tag_managed_rules(
+                    [{"description": rl_cfg.get("description", "Rate limit excessive requests per IP")}], "rl"
+                ),
+            )
+        )
+    if z.get("url_rewrites"):
+        rw_rules = [
+            {"description": item.get("description", f"Rewrite {item['host']} paths to {item['target_prefix']}")}
+            for item in z["url_rewrites"]
+        ]
+        phases.append(("http_request_transform", tag_managed_rules(rw_rules, "rw")))
+    if z.get("rum_config_rule"):
+        allowed = [h.strip() for h in z["rum_config_rule"].get("allow_auto_rum_hosts") or [] if h.strip()]
+        if allowed:
+            phases.append(
+                (
+                    "http_config_settings",
+                    tag_managed_rules([{"description": f"Disable zone auto-RUM outside {', '.join(allowed)}"}], "cfg"),
+                )
+            )
+    return phases
+
+
+def _check_live_unmanaged_hardening(
+    client: CloudflareClient,
+    account_id: str,
+    zones_cfg: list[dict[str, Any]],
+    br_cfg: dict[str, Any] | None,
+) -> dict[str, list[dict[str, Any]]]:
+    """Read-only GET audit of every phase apply_hardening_config would replace; never mutates Cloudflare."""
+    zone_names = [z["name"] for z in zones_cfg]
+    zone_ids = _resolve_zone_ids(client, account_id, zone_names) if zone_names else {}
+    findings: dict[str, list[dict[str, Any]]] = {}
+    for z in zones_cfg:
+        zname = z["name"]
+        zid = zone_ids[zname]
+        for phase, desired in _desired_zone_phase_rules(z):
+            existing = client.get_phase_entrypoint(f"/zones/{zid}", phase)
+            unmanaged = find_unmanaged_rules(existing, desired)
+            if unmanaged:
+                findings[f"{zname}:{phase}"] = unmanaged
+                print(f"  [UNMANAGED] {zname} ({phase}): {len(unmanaged)} rule(s):")
+                for r in unmanaged:
+                    print(f"    - id={r.get('id')} action={r.get('action')} description={r.get('description')!r}")
+    if br_cfg and br_cfg.get("redirects"):
+        br_rules = tag_managed_rules(
+            [{"description": br_cfg.get("rule_description", "Redirect *.pages.dev mirrors to custom domains")}],
+            "bulkredir",
+        )
+        existing_br = client.get_phase_entrypoint(f"/accounts/{account_id}", "http_request_redirect")
+        unmanaged_br = find_unmanaged_rules(existing_br, br_rules)
+        if unmanaged_br:
+            findings["account:http_request_redirect"] = unmanaged_br
+            print(f"  [UNMANAGED] account Bulk Redirects (http_request_redirect): {len(unmanaged_br)} rule(s):")
+            for r in unmanaged_br:
+                print(f"    - id={r.get('id')} action={r.get('action')} description={r.get('description')!r}")
+    return findings
+
+
 def apply_hardening_config(
     config: dict[str, Any],
     account_id: str | None = None,
@@ -325,13 +402,20 @@ def apply_hardening_config(
     base_url: str = DEFAULT_BASE_URL,
     poll_interval: float = 1.5,
     force: bool = False,
+    check_live: bool = False,
 ) -> dict[str, Any]:
     zones_cfg = config.get("zones") or []
     br_cfg = config.get("bulk_redirects")
     pages_cfg = config.get("pages_projects") or []
 
-    if dry_run:
-        summary: dict[str, Any] = {"dry_run": True, "zones": [], "bulk_redirects": 0, "pages_projects": []}
+    if dry_run or check_live:
+        summary: dict[str, Any] = {
+            "dry_run": True,
+            "zones": [],
+            "bulk_redirects": 0,
+            "pages_projects": [],
+            "unmanaged": {},
+        }
         print("DRY RUN: Planned Cloudflare hardening operations")
         for z in zones_cfg:
             zname = z["name"]
@@ -357,6 +441,24 @@ def apply_hardening_config(
         if pages_cfg:
             summary["pages_projects"] = [p["name"] for p in pages_cfg]
             print(f"  Pages Projects: {', '.join(summary['pages_projects'])}")
+        if check_live:
+            resolved_token = (token or os.environ.get("CLOUDFLARE_API_TOKEN", "")).strip()
+            if not resolved_token:
+                raise ValueError("Missing Cloudflare API token for --check-live. Set CLOUDFLARE_API_TOKEN or pass --token.")
+            client = CloudflareClient(token=resolved_token, base_url=base_url, poll_interval=poll_interval)
+            cfg_acc = (config.get("account_id") or "").strip()
+            resolved_acc = (account_id or os.environ.get("CLOUDFLARE_ACCOUNT_ID", "")).strip()
+            if not resolved_acc and cfg_acc and cfg_acc != PLACEHOLDER_ACCOUNT_ID and ACCOUNT_HEX_RE.match(cfg_acc):
+                resolved_acc = cfg_acc
+            if not resolved_acc:
+                resolved_acc = client.discover_account_id()
+            findings = _check_live_unmanaged_hardening(client, resolved_acc, zones_cfg, br_cfg)
+            summary["unmanaged"] = findings
+            if findings and not force:
+                raise UnmanagedRulesError(
+                    f"Live preflight found unmanaged rules in {len(findings)} phase(s): {', '.join(findings)}"
+                )
+            print("  Live preflight OK: 0 unmanaged rules across all configured phases.")
         return summary
 
     resolved_token = (token or os.environ.get("CLOUDFLARE_API_TOKEN", "")).strip()
@@ -421,6 +523,11 @@ def main() -> int:
     parser.add_argument("--token", default=None, help="Cloudflare API Token (defaults to CLOUDFLARE_API_TOKEN)")
     parser.add_argument("--dry-run", action="store_true", help="Print planned changes without calling Cloudflare API")
     parser.add_argument(
+        "--check-live",
+        action="store_true",
+        help="Read-only live preflight (GET only): inspect configured phases and report any unmanaged rules without mutating Cloudflare",
+    )
+    parser.add_argument(
         "--force",
         action="store_true",
         help="Replace rulesets even if they hold rules this toolkit does not manage (those rules will be deleted)",
@@ -439,6 +546,7 @@ def main() -> int:
             dry_run=args.dry_run,
             base_url=args.base_url,
             force=args.force,
+            check_live=args.check_live,
         )
     except Exception as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
