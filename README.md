@@ -47,11 +47,11 @@ Probes live endpoints after deployment to verify HTTP status codes, security hea
    python scripts/verify_blocklist.py
    ```
 
-3. Preview all API operations with `--dry-run` (no credentials required):
+3. Preview all API operations offline with `--dry-run` (no credentials required), or run a read-only live preflight (`GET` only, zero mutations) with `--dry-run --check-live` to list any unmanaged dashboard rules across all zones and account Bulk Redirects before applying:
    ```powershell
    python scripts/sync_cloudflare.py --dry-run
-   python scripts/sync_waf_rules.py --config config.json --dry-run
-   python scripts/apply_hardening.py --config config.json --dry-run
+   python scripts/sync_waf_rules.py --config config.json --dry-run --check-live
+   python scripts/apply_hardening.py --config config.json --dry-run --check-live
    ```
 
 4. Deploy to Cloudflare using a scoped API token in environment variables only:
