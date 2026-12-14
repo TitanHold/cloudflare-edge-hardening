@@ -30,6 +30,29 @@ from sync_cloudflare import (  # noqa: E402
 
 ACCOUNT_HEX_RE = re.compile(r"^[0-9a-f]{32}$")
 PLACEHOLDER_ACCOUNT_ID = "0" * 32
+WIREFILTER_HOST_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*$")
+WIREFILTER_PATH_RE = re.compile(r"^/[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]*$")
+LIST_NAME_RE = re.compile(r"^[a-z0-9_]{1,50}$")
+
+
+def _validate_wirefilter_host(host: str) -> str:
+    h = host.strip()
+    if not h or len(h) > 253 or not WIREFILTER_HOST_RE.match(h):
+        raise ValueError(f"Invalid hostname for Wirefilter expression: {host!r}")
+    return h
+
+
+def _validate_wirefilter_path(path: str, label: str = "path") -> str:
+    if not path or not WIREFILTER_PATH_RE.match(path) or any(ch in path for ch in ('"', "\\", "{", "}")):
+        raise ValueError(f"Invalid Wirefilter {label}: {path!r}")
+    return path
+
+
+def _validate_list_name(name: str) -> str:
+    n = name.strip()
+    if not LIST_NAME_RE.match(n):
+        raise ValueError(f"Invalid Cloudflare list name: {name!r} (expected ^[a-z0-9_]{{1,50}}$)")
+    return n
 
 
 def _resolve_zone_ids(client: CloudflareClient, account_id: str, zone_names: list[str]) -> dict[str, str]:
@@ -131,9 +154,9 @@ def _apply_url_rewrites(
 ) -> dict:
     rules = []
     for item in rewrites:
-        host = item["host"]
-        prefix = item["target_prefix"]
-        paths = item.get("paths") or ["/"]
+        host = _validate_wirefilter_host(str(item["host"]))
+        prefix = _validate_wirefilter_path(str(item["target_prefix"]), "target_prefix")
+        paths = [_validate_wirefilter_path(str(p), "path") for p in (item.get("paths") or ["/"])]
         paths_expr = " ".join(f'"{p}"' for p in paths)
         rules.append(
             {
@@ -157,7 +180,7 @@ def _apply_url_rewrites(
 def _apply_rum_config_rule(
     client: CloudflareClient, zone_id: str, rum_cfg: dict[str, Any], force: bool = False, label: str = ""
 ) -> dict | None:
-    allowed_hosts = [h.strip() for h in rum_cfg.get("allow_auto_rum_hosts") or [] if h.strip()]
+    allowed_hosts = [_validate_wirefilter_host(str(h)) for h in rum_cfg.get("allow_auto_rum_hosts") or [] if str(h).strip()]
     if not allowed_hosts:
         return None
     if len(allowed_hosts) == 1:
@@ -228,8 +251,28 @@ def _apply_caa_records(client: CloudflareClient, zone_id: str, zone_name: str, d
 def _apply_bulk_redirects(
     client: CloudflareClient, account_id: str, br_cfg: dict[str, Any], force: bool = False
 ) -> dict:
-    list_name = br_cfg.get("list_name", "pages_dev_redirects")
+    list_name = _validate_list_name(str(br_cfg.get("list_name", "pages_dev_redirects")))
     description = br_cfg.get("description", "Redirect default hostnames to canonical custom domains")
+    rs_payload = {
+        "name": "Bulk Redirects",
+        "description": description,
+        "rules": [
+            {
+                "action": "redirect",
+                "action_parameters": {"from_list": {"key": "http.request.full_uri", "name": list_name}},
+                "description": br_cfg.get("rule_description", "Redirect *.pages.dev mirrors to custom domains"),
+                "enabled": True,
+                "expression": f"http.request.full_uri in ${list_name}",
+            }
+        ],
+    }
+    rs_payload["rules"] = tag_managed_rules(rs_payload["rules"], "bulkredir")
+    # Guard the ACCOUNT-wide entrypoint BEFORE creating or mutating the redirect list so a
+    # refused overwrite leaves zero partial mutations behind.
+    guard_entrypoint_put(
+        client, f"/accounts/{account_id}", "http_request_redirect", rs_payload["rules"], force, f"account {account_id}"
+    )
+
     lists = client.request("GET", f"/accounts/{account_id}/rules/lists")["result"] or []
     target_list = next((lst for lst in lists if lst.get("name") == list_name), None)
     if target_list is None:
@@ -257,25 +300,6 @@ def _apply_bulk_redirects(
     if items:
         client.sync_items(account_id, target_list["id"], items, batch_size=0)
 
-    rs_payload = {
-        "name": "Bulk Redirects",
-        "description": description,
-        "rules": [
-            {
-                "action": "redirect",
-                "action_parameters": {"from_list": {"key": "http.request.full_uri", "name": list_name}},
-                "description": br_cfg.get("rule_description", "Redirect *.pages.dev mirrors to custom domains"),
-                "enabled": True,
-                "expression": f"http.request.full_uri in ${list_name}",
-            }
-        ],
-    }
-    rs_payload["rules"] = tag_managed_rules(rs_payload["rules"], "bulkredir")
-    # This entrypoint is ACCOUNT-wide: a full-replace PUT deletes every Bulk Redirect rule in
-    # the account, across all zones, so refuse when it holds rules we did not create.
-    guard_entrypoint_put(
-        client, f"/accounts/{account_id}", "http_request_redirect", rs_payload["rules"], force, f"account {account_id}"
-    )
     try:
         ruleset = client.request(
             "PUT",
@@ -476,6 +500,15 @@ def apply_hardening_config(
 
     zone_names = [z["name"] for z in zones_cfg]
     zone_ids = _resolve_zone_ids(client, resolved_acc, zone_names) if zone_names else {}
+
+    # Preflight all configured phases BEFORE applying any mutation so an unmanaged ruleset on a
+    # later zone or account Bulk Redirects never leaves earlier zones partially mutated.
+    if not force:
+        findings = _check_live_unmanaged_hardening(client, resolved_acc, zones_cfg, br_cfg)
+        if findings:
+            raise UnmanagedRulesError(
+                f"Preflight found unmanaged rules in {len(findings)} phase(s): {', '.join(findings)}"
+            )
 
     report: dict[str, Any] = {"account_id": resolved_acc, "zones": {}, "bulk_redirects": None, "pages_projects": []}
     for z in zones_cfg:
