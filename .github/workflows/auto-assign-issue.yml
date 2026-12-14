@@ -9,6 +9,6 @@ permissions:
 
 jobs:
   assign:
-    uses: TitanHold/.github/.github/workflows/auto-assign-issue.yml@main
+    uses: TitanHold/.github/.github/workflows/auto-assign-issue.yml@c4b344ae1fa28cda99ca6ce8b89bd40b1fb8ddbbb57540014742d351c572f29a # main
     with:
       assignees: adpaolucci

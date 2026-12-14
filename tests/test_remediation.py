@@ -367,5 +367,64 @@ class TestBlocklistIntervals(unittest.TestCase):
             )
 
 
+class TestWave3Hardening(MockServerCase):
+    def test_wirefilter_interpolation_validation_rejects_injection(self) -> None:
+        with self.assertRaises(ValueError):
+            ah._apply_url_rewrites(
+                self.client(),
+                "zone_example_001",
+                [{"host": 'evil.com" or true or http.host eq "x', "target_prefix": "/sub"}],
+            )
+        with self.assertRaises(ValueError):
+            ah._apply_url_rewrites(
+                self.client(),
+                "zone_example_001",
+                [{"host": "app.example.com", "target_prefix": '/sub", "x'}],
+            )
+        with self.assertRaises(ValueError):
+            ah._apply_rum_config_rule(
+                self.client(),
+                "zone_example_001",
+                {"allow_auto_rum_hosts": ['example.com" or true']},
+            )
+        with self.assertRaises(ValueError):
+            ah._apply_bulk_redirects(
+                self.client(),
+                ACCOUNT,
+                {"list_name": "bad_list or true", "redirects": []},
+            )
+
+    def test_preflight_blocks_before_partial_mutations(self) -> None:
+        self.state.entrypoints[f"/accounts/{ACCOUNT}|http_request_redirect"] = {
+            "id": "rs_acc",
+            "rules": [{"id": "other_br", "action": "redirect", "description": "Unmanaged redirect"}],
+        }
+        cfg = {
+            "zones": [{"name": "example.com", "settings": {"ssl": "strict"}}],
+            "bulk_redirects": {
+                "list_name": "pages_dev_redirects",
+                "redirects": [{"source_url": "example-site.pages.dev/", "target_url": "https://example.com/"}],
+            },
+        }
+        with self.assertRaises(sc.UnmanagedRulesError):
+            ah.apply_hardening_config(cfg, account_id=ACCOUNT, token=TOKEN, base_url=self.base_url)
+        # Preflight must fail before issuing any PATCH/POST/PUT mutations
+        self.assertTrue(all(c[0] == "GET" for c in self.state.calls), self.state.calls)
+
+    def test_verify_blocklist_enforces_checks_under_python_O(self) -> None:
+        import subprocess
+        import sys
+
+        with tempfile.TemporaryDirectory() as td:
+            res = subprocess.run(
+                [sys.executable, "-O", str(SCRIPTS_DIR / "verify_blocklist.py"), "--out-dir", td],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res.returncode, 0, "verify_blocklist.py must fail closed under python -O")
+            self.assertIn("VERIFICATION FAILED", res.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
