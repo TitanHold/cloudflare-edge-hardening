@@ -462,6 +462,67 @@ class TestWave3Hardening(MockServerCase):
                     zone_extra_prefixes={"example.com": [bad_prefix]},
                 )
 
+    def test_list_rules_lists_follows_pagination(self) -> None:
+        class _PagedClient(sc.CloudflareClient):
+            def __init__(self) -> None:
+                super().__init__(token=TOKEN, base_url="http://127.0.0.1:1")
+                self.seen: list[str] = []
+
+            def request(self, method: str, path: str, payload=None):
+                self.seen.append(path)
+                if "&page=1" in path:
+                    return {
+                        "success": True,
+                        "result": [{"id": "l1", "name": "first_list", "kind": "ip"}],
+                        "result_info": {"page": 1, "total_pages": 2},
+                    }
+                return {
+                    "success": True,
+                    "result": [{"id": "l2", "name": "second_list", "kind": "redirect"}],
+                    "result_info": {"page": 2, "total_pages": 2},
+                }
+
+        c = _PagedClient()
+        lists = c.list_rules_lists(ACCOUNT)
+        self.assertEqual([x["name"] for x in lists], ["first_list", "second_list"])
+        self.assertEqual(len(c.seen), 2)
+
+    def test_desired_url_rewrites_normalizes_host_and_validates_prefix(self) -> None:
+        phases = ah._desired_zone_phase_rules(
+            {"url_rewrites": [{"host": "  app.example.com  ", "target_prefix": "/sub"}]}
+        )
+        self.assertEqual(len(phases), 1)
+        self.assertEqual(phases[0][1][0]["description"], "Rewrite app.example.com paths to /sub")
+        with self.assertRaises(ValueError):
+            ah._desired_zone_phase_rules(
+                {"url_rewrites": [{"host": "app.example.com", "target_prefix": "  /sub  "}]}
+            )
+
+    def test_invalid_json_response_wrapped_as_api_error(self) -> None:
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        class _BadJsonHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b"not-valid-json")
+
+            def log_message(self, *args):
+                pass
+
+        srv = HTTPServer(("127.0.0.1", 0), _BadJsonHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            c = sc.CloudflareClient(token=TOKEN, base_url=f"http://127.0.0.1:{srv.server_address[1]}")
+            with self.assertRaises(sc.CloudflareAPIError) as ctx:
+                c.request("GET", "/accounts")
+            self.assertIn("Invalid JSON response", str(ctx.exception))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

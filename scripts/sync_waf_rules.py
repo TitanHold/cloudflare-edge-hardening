@@ -131,11 +131,14 @@ def sync_waf_rules(
                         print(f"    - id={r.get('id')} action={r.get('action')} description={r.get('description')!r}")
             if findings and not force:
                 raise UnmanagedRulesError(f"Live WAF preflight found unmanaged rules in zone(s): {', '.join(findings)}")
-            print("  Live WAF preflight OK: 0 unmanaged custom WAF rules.")
+            if findings:
+                print(f"  Live WAF preflight WARNING (--force): {len(findings)} zone(s) have unmanaged custom WAF rules.")
+            else:
+                print("  Live WAF preflight OK: 0 unmanaged custom WAF rules.")
         return {z: rules for z, (_, rules) in resolved_rules.items()}
 
-    resolved_token = token or os.environ.get("CLOUDFLARE_API_TOKEN", "").strip()
-    resolved_account = account_id or os.environ.get("CLOUDFLARE_ACCOUNT_ID", "").strip()
+    resolved_token = (token or os.environ.get("CLOUDFLARE_API_TOKEN", "")).strip()
+    resolved_account = (account_id or os.environ.get("CLOUDFLARE_ACCOUNT_ID", "")).strip()
     if not resolved_token:
         raise ValueError("Missing CLOUDFLARE_API_TOKEN or --token")
     if not resolved_account:
