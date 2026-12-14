@@ -144,14 +144,22 @@ def sync_waf_rules(
     client = CloudflareClient(token=resolved_token, base_url=base_url, timeout=30)
     zone_id_map = client.list_account_zones(resolved_account)
 
-    deployed: dict[str, list[dict]] = {}
+    # Preflight ALL target zones before issuing any PUT so a missing zone or
+    # unmanaged rule on a later zone never leaves earlier zones partially updated.
+    missing_zones = [zname for zname in resolved_rules if zname not in zone_id_map]
+    if missing_zones:
+        raise RuntimeError(f"Zone(s) not found in account {resolved_account}: {', '.join(missing_zones)}")
+
+    prepared: list[tuple[str, str, str, list[dict]]] = []
     for zname, (profile_name, rules) in resolved_rules.items():
-        if zname not in zone_id_map:
-            raise RuntimeError(f"Zone {zname!r} not found in account {resolved_account}")
         zid = zone_id_map[zname]
         managed_rules = tag_managed_rules(rules, "waf")
         # A full-replace PUT deletes every rule in the phase, including dashboard-made ones.
         guard_entrypoint_put(client, f"/zones/{zid}", WAF_PHASE, managed_rules, force, zname)
+        prepared.append((zname, profile_name, zid, managed_rules))
+
+    deployed: dict[str, list[dict]] = {}
+    for zname, profile_name, zid, managed_rules in prepared:
         payload = {
             "name": "default",
             "rules": managed_rules,

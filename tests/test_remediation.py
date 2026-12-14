@@ -425,6 +425,43 @@ class TestWave3Hardening(MockServerCase):
             self.assertNotEqual(res.returncode, 0, "verify_blocklist.py must fail closed under python -O")
             self.assertIn("VERIFICATION FAILED", res.stderr)
 
+    def test_sync_waf_rules_preflights_all_zones_before_any_put(self) -> None:
+        self.state.zones.append({"id": "zone_second_002", "name": "second.example.com"})
+        self.state.entrypoints["/zones/zone_second_002|http_request_firewall_custom"] = {
+            "id": "rs_waf_2",
+            "rules": [{"id": "unmanaged_1", "action": "block", "description": "Manual dashboard rule"}],
+        }
+        with tempfile.TemporaryDirectory() as td:
+            bundle_path = Path(td) / "waf_rules_bundle.json"
+            bundle_path.write_text(
+                json.dumps({"zones": {"default": [{"action": "block", "expression": "true", "description": "R1"}]}}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(sc.UnmanagedRulesError):
+                swr.sync_waf_rules(
+                    bundle_path=bundle_path,
+                    zone_names=["example.com", "second.example.com"],
+                    account_id=ACCOUNT,
+                    token=TOKEN,
+                    base_url=self.base_url,
+                )
+        self.assertTrue(
+            all(c[0] == "GET" for c in self.state.calls),
+            f"Expected zero PUTs when second zone fails preflight, got: {self.state.calls}",
+        )
+
+    def test_waf_extra_prefix_rejects_backslash_wirefilter_escape(self) -> None:
+        for bad_prefix in ['/foo\\', '/foo\\" or true', "relative/path", "/bad\nline"]:
+            with self.assertRaises(ValueError, msg=f"expected rejection for {bad_prefix!r}"):
+                bb.build_waf_rules_bundle(
+                    waf_blocked_asns=[64512],
+                    list_name="test_list",
+                    generated_utc="t",
+                    asndrop_count=0,
+                    hosting_count=1,
+                    zone_extra_prefixes={"example.com": [bad_prefix]},
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

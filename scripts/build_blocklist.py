@@ -544,8 +544,10 @@ def build_waf_rules_bundle(
         cleaned = [p.strip().lower() for p in extra_prefixes if p and p.strip()]
         if cleaned:
             for p in cleaned:
-                if '"' in p:
-                    raise ValueError(f"Invalid double-quote in WAF extra prefix for {zname}: {p!r}")
+                if not p.startswith("/") or any(
+                    ch in ('"', "\\", "{", "}") or ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in p
+                ):
+                    raise ValueError(f"Invalid Wirefilter character in WAF extra prefix for {zname}: {p!r}")
             extras = " ".join(f'or starts_with(lower(http.request.uri.path), "{p}")' for p in cleaned)
             zones[zname] = zone_rules(f"{base_r1} {extras})")
         else:
