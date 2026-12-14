@@ -470,7 +470,7 @@ class TestWave3Hardening(MockServerCase):
 
             def request(self, method: str, path: str, payload=None):
                 self.seen.append(path)
-                if "page=1" in path:
+                if "&page=1" in path:
                     return {
                         "success": True,
                         "result": [{"id": "l1", "name": "first_list", "kind": "ip"}],
@@ -487,14 +487,20 @@ class TestWave3Hardening(MockServerCase):
         self.assertEqual([x["name"] for x in lists], ["first_list", "second_list"])
         self.assertEqual(len(c.seen), 2)
 
-    def test_desired_url_rewrites_normalizes_host_and_prefix_whitespace(self) -> None:
+    def test_desired_url_rewrites_normalizes_host_and_validates_prefix(self) -> None:
         phases = ah._desired_zone_phase_rules(
-            {"url_rewrites": [{"host": "  app.example.com  ", "target_prefix": "  /sub  "}]}
+            {"url_rewrites": [{"host": "  app.example.com  ", "target_prefix": "/sub"}]}
         )
         self.assertEqual(len(phases), 1)
         self.assertEqual(phases[0][1][0]["description"], "Rewrite app.example.com paths to /sub")
+        with self.assertRaises(ValueError):
+            ah._desired_zone_phase_rules(
+                {"url_rewrites": [{"host": "app.example.com", "target_prefix": "  /sub  "}]}
+            )
 
     def test_invalid_json_response_wrapped_as_api_error(self) -> None:
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
         class _BadJsonHandler(BaseHTTPRequestHandler):
             def do_GET(self):
                 self.send_response(200)
