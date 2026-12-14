@@ -7,6 +7,7 @@ to Cloudflare via the Lists API, bypassing the Dashboard's 100-line CSV upload l
 from __future__ import annotations
 
 import argparse
+import http.client
 import ipaddress
 import json
 import os
@@ -127,10 +128,17 @@ class CloudflareClient:
             req = urllib.request.Request(url, data=body, headers=headers, method=method)
             try:
                 with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
-                    if not data.get("success", False):
+                    raw_body = resp.read().decode("utf-8", "replace")
+                    try:
+                        data = json.loads(raw_body)
+                    except json.JSONDecodeError as exc:
                         raise CloudflareAPIError(
-                            f"Cloudflare API {method} {path} returned success=false: {data.get('errors')}",
+                            f"Invalid JSON response on {method} {path}: {exc}",
+                            status_code=resp.status,
+                        ) from exc
+                    if not isinstance(data, dict) or not data.get("success", False):
+                        raise CloudflareAPIError(
+                            f"Cloudflare API {method} {path} returned success=false: {data.get('errors') if isinstance(data, dict) else data!r}",
                             status_code=resp.status,
                         )
                     return data
@@ -146,7 +154,7 @@ class CloudflareClient:
                     f"HTTP {exc.code} on {method} {path}: {err_body}",
                     status_code=exc.code,
                 ) from exc
-            except (urllib.error.URLError, socket.timeout, TimeoutError, ConnectionError) as exc:
+            except (urllib.error.URLError, socket.timeout, TimeoutError, ConnectionError, http.client.HTTPException) as exc:
                 if idempotent and can_retry:
                     wait_s = RETRY_BACKOFFS[attempt]
                     print(f"  [network error: {exc}] Waiting {wait_s:g}s before retry ({attempt + 1}/{len(RETRY_BACKOFFS)})...")
@@ -180,8 +188,17 @@ class CloudflareClient:
             raise
 
     def discover_account_id(self) -> str:
-        resp = self.request("GET", "/accounts?per_page=50")
-        accounts = resp.get("result") or []
+        accounts: list[dict] = []
+        page = 1
+        while True:
+            resp = self.request("GET", f"/accounts?per_page=50&page={page}")
+            batch = resp.get("result") or []
+            accounts.extend(batch)
+            info = resp.get("result_info") or {}
+            total_pages = int(info.get("total_pages") or 1)
+            if page >= total_pages or not batch:
+                break
+            page += 1
         if len(accounts) == 1:
             return accounts[0]["id"]
         if not accounts:
@@ -194,6 +211,20 @@ class CloudflareClient:
             f"Multiple Cloudflare accounts accessible ({summary}). "
             "Pass --account-id or set CLOUDFLARE_ACCOUNT_ID to select one."
         )
+
+    def list_rules_lists(self, account_id: str, per_page: int = 100) -> list[dict]:
+        """Return every rules list in the account, following result_info.total_pages."""
+        found: list[dict] = []
+        page = 1
+        while True:
+            resp = self.request("GET", f"/accounts/{account_id}/rules/lists?per_page={per_page}&page={page}")
+            batch = resp.get("result") or []
+            found.extend(batch)
+            info = resp.get("result_info") or {}
+            total_pages = int(info.get("total_pages") or 1)
+            if page >= total_pages or not batch:
+                return found
+            page += 1
 
     def get_or_create_ip_list(
         self,
@@ -209,8 +240,7 @@ class CloudflareClient:
                 raise CloudflareAPIError(f"List {list_id} has kind={lst.get('kind')!r}, expected 'ip'")
             return lst
 
-        resp = self.request("GET", f"/accounts/{account_id}/rules/lists")
-        for lst in resp.get("result") or []:
+        for lst in self.list_rules_lists(account_id):
             if lst.get("name") == list_name:
                 if lst.get("kind") != "ip":
                     raise CloudflareAPIError(

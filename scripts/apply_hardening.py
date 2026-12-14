@@ -212,7 +212,6 @@ def _apply_rum_config_rule(
 
 
 def _apply_caa_records(client: CloudflareClient, zone_id: str, zone_name: str, desired: list[dict[str, str]]) -> int:
-    existing_resp = client.request("GET", f"/zones/{zone_id}/dns_records?type=CAA&per_page=100")
     # Key on (name, tag, value): the same CAA tag/value on the apex must not hide a
     # missing record on a subdomain (or vice versa). Names are compared case-insensitively
     # without a trailing dot, and "@" means the zone apex.
@@ -221,10 +220,19 @@ def _apply_caa_records(client: CloudflareClient, zone_id: str, zone_name: str, d
         return zone_name.lower() if n in ("", "@") else n
 
     existing_keys: set[tuple[str, str, str]] = set()
-    for rec in existing_resp.get("result") or []:
-        data = rec.get("data") or {}
-        if "tag" in data and "value" in data:
-            existing_keys.add((_norm_name(rec.get("name")), str(data["tag"]), str(data["value"])))
+    page = 1
+    while True:
+        existing_resp = client.request("GET", f"/zones/{zone_id}/dns_records?type=CAA&per_page=100&page={page}")
+        batch = existing_resp.get("result") or []
+        for rec in batch:
+            data = rec.get("data") or {}
+            if "tag" in data and "value" in data:
+                existing_keys.add((_norm_name(rec.get("name")), str(data["tag"]), str(data["value"])))
+        info = existing_resp.get("result_info") or {}
+        total_pages = int(info.get("total_pages") or 1)
+        if page >= total_pages or not batch:
+            break
+        page += 1
 
     created = 0
     for rec in desired:
@@ -273,7 +281,7 @@ def _apply_bulk_redirects(
         client, f"/accounts/{account_id}", "http_request_redirect", rs_payload["rules"], force, f"account {account_id}"
     )
 
-    lists = client.request("GET", f"/accounts/{account_id}/rules/lists")["result"] or []
+    lists = client.list_rules_lists(account_id)
     target_list = next((lst for lst in lists if lst.get("name") == list_name), None)
     if target_list is None:
         target_list = client.request(
@@ -366,7 +374,12 @@ def _desired_zone_phase_rules(z: dict[str, Any]) -> list[tuple[str, list[dict[st
         )
     if z.get("url_rewrites"):
         rw_rules = [
-            {"description": item.get("description", f"Rewrite {item['host']} paths to {item['target_prefix']}")}
+            {
+                "description": item.get(
+                    "description",
+                    f"Rewrite {_validate_wirefilter_host(item['host'])} paths to {_validate_wirefilter_path(item['target_prefix'])}",
+                )
+            }
             for item in z["url_rewrites"]
         ]
         phases.append(("http_request_transform", tag_managed_rules(rw_rules, "rw")))
@@ -482,7 +495,10 @@ def apply_hardening_config(
                 raise UnmanagedRulesError(
                     f"Live preflight found unmanaged rules in {len(findings)} phase(s): {', '.join(findings)}"
                 )
-            print("  Live preflight OK: 0 unmanaged rules across all configured phases.")
+            if findings:
+                print(f"  Live preflight WARNING (--force): {len(findings)} phase(s) have unmanaged rules.")
+            else:
+                print("  Live preflight OK: 0 unmanaged rules across all configured phases.")
         return summary
 
     resolved_token = (token or os.environ.get("CLOUDFLARE_API_TOKEN", "")).strip()
