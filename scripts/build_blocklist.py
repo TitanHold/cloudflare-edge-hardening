@@ -1162,9 +1162,8 @@ def build_blocklist(
     final_v4 = collapse_tagged(pre_topup_v4 + t4_entries, 4)
     final_v6 = collapse_tagged(pre_topup_v6, 6)
 
-    assert len(final_v4) + len(final_v6) <= max_items, (
-        f"Item budget exceeded: {len(final_v4) + len(final_v6)} > {max_items}"
-    )
+    if len(final_v4) + len(final_v6) > max_items:
+        raise ValueError(f"Item budget exceeded: {len(final_v4) + len(final_v6)} > {max_items}")
 
     # 5. Annotate & Write Deliverables
     if not quiet:
