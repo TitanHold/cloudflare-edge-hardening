@@ -626,22 +626,22 @@ def build_waf_rules_bundle(
         r2_expr = (
             f'((ip.src.continent eq "T1" or ip.src.country eq "XX" '
             f'or not ip.src.country in {{{countries_expr}}} '
-            f'or ip.src in ${list_name}) and not cf.client.bot)'
+            f'or ip.src in ${list_name}) and {exempt_clause}{host_guard} and not cf.client.bot)'
         )
-        r3_expr = f"(ip.src.asnum in {{{asns_expr}}} and not cf.client.bot)"
+        r3_expr = f"(ip.src.asnum in {{{asns_expr}}} and {exempt_clause}{host_guard} and not cf.client.bot)"
 
         chal_countries = cfg.get("challenge_countries")
         if chal_countries:
             c_list = [_validate_wf_country(c, zname) for c in chal_countries]
             if len(c_list) == 1:
-                r4_expr = f'(ip.src.country eq "{c_list[0]}" and not cf.client.bot)'
+                r4_expr = f'(ip.src.country eq "{c_list[0]}" and {exempt_clause}{host_guard} and not cf.client.bot)'
                 r4_desc = f"Challenge {c_list[0]} Traffic"
             else:
                 c_expr = " ".join(f'"{c}"' for c in c_list)
-                r4_expr = f"(ip.src.country in {{{c_expr}}} and not cf.client.bot)"
+                r4_expr = f"(ip.src.country in {{{c_expr}}} and {exempt_clause}{host_guard} and not cf.client.bot)"
                 r4_desc = f"Challenge {'/'.join(c_list)} Traffic"
         else:
-            r4_expr = '(not ip.src.country in {"CA" "US"} and not cf.client.bot)'
+            r4_expr = f'(not ip.src.country in {{"CA" "US"}} and {exempt_clause}{host_guard} and not cf.client.bot)'
             r4_desc = "Challenge Allied Non-CA/US Traffic"
 
         curl_clause = 'or lower(http.user_agent) contains "curl/" ' if cfg.get("challenge_curl") else ""

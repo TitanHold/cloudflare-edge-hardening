@@ -587,7 +587,10 @@ class TestWave3Hardening(MockServerCase):
         self.assertEqual(len(strict_rules), 5)
         self.assertNotIn("/cdn-cgi/zaraz/", strict_rules[0]["expression"])
         self.assertIn('not ip.src.country in {"CA" "US"}', strict_rules[1]["expression"])
-        self.assertEqual(strict_rules[3]["expression"], '(ip.src.country eq "US" and not cf.client.bot)')
+        self.assertTrue(strict_rules[3]["expression"].startswith('(ip.src.country eq "US" and not ('))
+        self.assertIn('"/llms.txt"', strict_rules[3]["expression"])
+        self.assertIn('"/.well-known/security.txt"', strict_rules[3]["expression"])
+        self.assertTrue(strict_rules[3]["expression"].endswith('and not cf.client.bot)'))
         self.assertIn('contains "curl/"', strict_rules[4]["expression"])
 
         oss_rules = bundle["zones"]["oss.example"]
