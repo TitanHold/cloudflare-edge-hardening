@@ -265,6 +265,13 @@ class TestWafBundleAndSync(unittest.TestCase):
         self.assertIn("/sitemap-hub.xml", default_r5)
         self.assertIn("/llms.txt", default_r5)
 
+        # Strict profile Rules 2-5 must all exempt public discovery endpoints so global AI/security fetchers stay reachable
+        for idx in (1, 2, 3, 4):
+            expr = bundle["zones"]["default"][idx]["expression"]
+            for discovery_path in ("/robots.txt", "/sitemap.xml", "/llms.txt", "/llms-full.txt", "/.well-known/security.txt"):
+                self.assertIn(discovery_path, expr, f"strict rule {idx + 1} missing discovery exemption {discovery_path}")
+            self.assertLess(len(expr), 4096)
+
     def test_sync_waf_rules_default_fallback_and_custom_override(self) -> None:
         bundle = bb.build_waf_rules_bundle(
             waf_blocked_asns=[63949],
