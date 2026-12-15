@@ -429,6 +429,35 @@ def interval_to_cidrs_with_tag(
 # 5-Rule WAF Bundle Builder
 # ---------------------------------------------------------------------------
 
+_WF_COUNTRY_RE = re.compile(r"^[A-Z]{2}$")
+_WF_HOST_RE = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*$"
+)
+
+
+def _validate_wf_path(path: str, label: str) -> str:
+    p = path.strip()
+    if not p.startswith("/") or any(
+        ch in ('"', "\\", "{", "}") or ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in p
+    ):
+        raise ValueError(f"Invalid Wirefilter character in {label}: {path!r}")
+    return p
+
+
+def _validate_wf_country(code: str, zname: str) -> str:
+    c = code.strip().upper()
+    if not _WF_COUNTRY_RE.match(c):
+        raise ValueError(f"Invalid ISO-2 country code for {zname}: {code!r}")
+    return c
+
+
+def _validate_wf_host(host: str, zname: str) -> str:
+    h = host.strip().lower()
+    if not h or len(h) > 253 or not _WF_HOST_RE.match(h):
+        raise ValueError(f"Invalid hostname in skip_hosts for {zname}: {host!r}")
+    return h
+
+
 def build_waf_rules_bundle(
     waf_blocked_asns: list[int],
     list_name: str,
@@ -436,74 +465,206 @@ def build_waf_rules_bundle(
     asndrop_count: int,
     hosting_count: int,
     zone_extra_prefixes: dict[str, list[str]] | None = None,
+    zone_waf_configs: dict[str, dict] | None = None,
 ) -> dict:
-    countries_expr = " ".join(f'"{c}"' for c in ALLOWED_COUNTRIES)
     asns_expr = " ".join(str(a) for a in sorted(waf_blocked_asns))
+    default_discovery_paths = [
+        "/robots.txt",
+        "/llms.txt",
+        "/llms-full.txt",
+        "/.well-known/security.txt",
+        "/sitemap.xml",
+        "/sitemap-hub.xml",
+    ]
 
-    base_r1 = (
-        '((not http.request.method in {"GET" "HEAD"} '
-        'and not (http.request.method eq "POST" and (starts_with(http.request.uri.path, "/cdn-cgi/zaraz/") or http.request.uri.path eq "/cdn-cgi/rum"))) '
-        'or lower(http.request.uri.path) in {"/agents.md" "/readme.md" "/.gitignore" "/.gitattributes" "/_headers" "/_redirects" "/.env" "/wp-login.php" "/xmlrpc.php"} '
-        'or starts_with(lower(http.request.uri.path), "/.git/") '
-        'or starts_with(lower(http.request.uri.path), "/.github/") '
-        'or starts_with(lower(http.request.uri.path), "/.wrangler/") '
-        'or starts_with(lower(http.request.uri.path), "/wp-admin") '
-        'or starts_with(lower(http.request.uri.path), "/wp-content") '
-        'or starts_with(lower(http.request.uri.path), "/wp-includes") '
-        'or starts_with(lower(http.request.uri.path), "/phpmyadmin") '
-        'or starts_with(lower(http.request.uri.path), "/cgi-bin/") '
-        'or starts_with(lower(http.request.uri.path), "/vendor/phpunit") '
-        'or starts_with(lower(http.request.uri.path), "/actuator") '
-        'or ends_with(lower(http.request.uri.path), ".php") '
-        'or ends_with(lower(http.request.uri.path), ".asp") '
-        'or ends_with(lower(http.request.uri.path), ".aspx") '
-        'or ends_with(lower(http.request.uri.path), ".jsp") '
-        'or ends_with(lower(http.request.uri.path), ".sql") '
-        'or ends_with(lower(http.request.uri.path), ".bak") '
-        'or ends_with(lower(http.request.uri.path), ".env") '
-        'or lower(http.request.uri.path) contains ".." '
-        'or lower(http.request.uri.query) contains "../" '
-        'or lower(http.request.uri.query) contains "<script" '
-        'or lower(http.request.uri.query) contains "union select" '
-        'or lower(http.user_agent) contains "sqlmap" '
-        'or lower(http.user_agent) contains "nikto" '
-        'or lower(http.user_agent) contains "nmap" '
-        'or lower(http.user_agent) contains "masscan" '
-        'or lower(http.user_agent) contains "zgrab" '
-        'or lower(http.user_agent) contains "nuclei" '
-        'or lower(http.user_agent) contains "acunetix" '
-        'or lower(http.user_agent) contains "gobuster" '
-        'or lower(http.user_agent) contains "dirbuster" '
-        'or lower(http.user_agent) contains "ffuf" '
-        'or lower(http.user_agent) contains "wpscan"'
-    )
+    def build_r1(
+        zname: str,
+        extra_prefixes: list[str] | None = None,
+        allow_zaraz_post: bool = True,
+        allow_post_paths: list[str] | None = None,
+    ) -> str:
+        post_clauses: list[str] = []
+        if allow_zaraz_post:
+            post_clauses.append('starts_with(http.request.uri.path, "/cdn-cgi/zaraz/")')
+        post_clauses.append('http.request.uri.path eq "/cdn-cgi/rum"')
+        for p in allow_post_paths or []:
+            vp = _validate_wf_path(p, f"allow_post_paths for {zname}")
+            post_clauses.append(f'http.request.uri.path eq "{vp}"')
+        post_expr = (
+            post_clauses[0] if len(post_clauses) == 1 else f"({' or '.join(post_clauses)})"
+        )
+        r1 = (
+            '((not http.request.method in {"GET" "HEAD"} '
+            f'and not (http.request.method eq "POST" and {post_expr})) '
+            'or lower(http.request.uri.path) in {"/agents.md" "/readme.md" "/.gitignore" "/.gitattributes" "/_headers" "/_redirects" "/.env" "/wp-login.php" "/xmlrpc.php"} '
+            'or starts_with(lower(http.request.uri.path), "/.git/") '
+            'or starts_with(lower(http.request.uri.path), "/.github/") '
+            'or starts_with(lower(http.request.uri.path), "/.wrangler/") '
+            'or starts_with(lower(http.request.uri.path), "/wp-admin") '
+            'or starts_with(lower(http.request.uri.path), "/wp-content") '
+            'or starts_with(lower(http.request.uri.path), "/wp-includes") '
+            'or starts_with(lower(http.request.uri.path), "/phpmyadmin") '
+            'or starts_with(lower(http.request.uri.path), "/cgi-bin/") '
+            'or starts_with(lower(http.request.uri.path), "/vendor/phpunit") '
+            'or starts_with(lower(http.request.uri.path), "/actuator") '
+            'or ends_with(lower(http.request.uri.path), ".php") '
+            'or ends_with(lower(http.request.uri.path), ".asp") '
+            'or ends_with(lower(http.request.uri.path), ".aspx") '
+            'or ends_with(lower(http.request.uri.path), ".jsp") '
+            'or ends_with(lower(http.request.uri.path), ".sql") '
+            'or ends_with(lower(http.request.uri.path), ".bak") '
+            'or ends_with(lower(http.request.uri.path), ".env") '
+            'or lower(http.request.uri.path) contains ".." '
+            'or lower(http.request.uri.query) contains "../" '
+            'or lower(http.request.uri.query) contains "<script" '
+            'or lower(http.request.uri.query) contains "union select" '
+            'or lower(http.user_agent) contains "sqlmap" '
+            'or lower(http.user_agent) contains "nikto" '
+            'or lower(http.user_agent) contains "nmap" '
+            'or lower(http.user_agent) contains "masscan" '
+            'or lower(http.user_agent) contains "zgrab" '
+            'or lower(http.user_agent) contains "nuclei" '
+            'or lower(http.user_agent) contains "acunetix" '
+            'or lower(http.user_agent) contains "gobuster" '
+            'or lower(http.user_agent) contains "dirbuster" '
+            'or lower(http.user_agent) contains "ffuf" '
+            'or lower(http.user_agent) contains "wpscan"'
+        )
+        cleaned = [p.strip().lower() for p in (extra_prefixes or []) if p and p.strip()]
+        if cleaned:
+            for p in cleaned:
+                _validate_wf_path(p, f"WAF extra prefix for {zname}")
+            extras = " ".join(f'or starts_with(lower(http.request.uri.path), "{p}")' for p in cleaned)
+            return f"{r1} {extras})"
+        return f"{r1})"
 
-    default_r1 = f"{base_r1})"
+    def build_exempt_clause(zname: str, extra_exempt_paths: list[str] | None = None) -> str:
+        paths = list(default_discovery_paths)
+        for p in extra_exempt_paths or []:
+            vp = _validate_wf_path(p, f"exempt_paths for {zname}")
+            if vp not in paths:
+                paths.append(vp)
+        paths_expr = " ".join(f'"{p}"' for p in paths)
+        return (
+            f'not (http.request.uri.path in {{{paths_expr}}} '
+            'or ends_with(lower(http.request.uri.path), "/llms.txt") '
+            'or ends_with(lower(http.request.uri.path), "/sitemap.xml"))'
+        )
 
-    rule2_expr = (
-        f'((ip.src.continent eq "T1" or ip.src.country eq "XX" '
-        f'or not ip.src.country in {{{countries_expr}}} '
-        f'or ip.src in ${list_name}) and not cf.client.bot)'
-    )
-    rule3_expr = f"(ip.src.asnum in {{{asns_expr}}} and not cf.client.bot)"
-    rule4_expr = '(not ip.src.country in {"CA" "US"} and not cf.client.bot)'
-    rule5_expr = (
-        '((http.user_agent eq "" or http.request.version eq "HTTP/1.0" '
-        'or lower(http.user_agent) contains "python-requests" '
-        'or lower(http.user_agent) contains "python-urllib" '
-        'or lower(http.user_agent) contains "aiohttp" '
-        'or lower(http.user_agent) contains "httpx" '
-        'or lower(http.user_agent) contains "go-http-client" '
-        'or lower(http.user_agent) contains "scrapy" '
-        'or lower(http.user_agent) contains "headlesschrome" '
-        'or lower(http.user_agent) contains "phantomjs" '
-        'or lower(http.user_agent) contains "libwww-perl" '
-        'or lower(http.user_agent) contains "wget/") '
-        'and not (http.request.uri.path in {"/robots.txt" "/llms.txt" "/llms-full.txt" "/.well-known/security.txt" "/sitemap.xml" "/sitemap-hub.xml"} or ends_with(lower(http.request.uri.path), "/llms.txt") or ends_with(lower(http.request.uri.path), "/sitemap.xml")) '
-        'and not cf.client.bot)'
-    )
+    def build_host_guard(zname: str, skip_hosts: list[str] | None = None) -> str:
+        hosts = [_validate_wf_host(h, zname) for h in (skip_hosts or []) if h and h.strip()]
+        if not hosts:
+            return ""
+        if len(hosts) == 1:
+            return f' and http.host ne "{hosts[0]}"'
+        hosts_expr = " ".join(f'"{h}"' for h in hosts)
+        return f" and not http.host in {{{hosts_expr}}}"
 
-    def zone_rules(r1_expr: str) -> list[dict]:
+    def build_zone_rules(zname: str, extra_prefixes: list[str] | None, wcfg: dict | None) -> list[dict]:
+        cfg = wcfg or {}
+        profile = str(cfg.get("profile") or "strict").strip().lower()
+        if profile not in ("strict", "open_source"):
+            raise ValueError(f"Unsupported WAF profile for {zname}: {profile!r} (expected 'strict' or 'open_source')")
+
+        allow_zaraz_post = bool(cfg.get("allow_zaraz_post", True))
+        allow_post_paths = list(cfg.get("allow_post_paths") or [])
+        r1_expr = build_r1(zname, extra_prefixes, allow_zaraz_post=allow_zaraz_post, allow_post_paths=allow_post_paths)
+        exempt_clause = build_exempt_clause(zname, list(cfg.get("exempt_paths") or []))
+        host_guard = build_host_guard(zname, list(cfg.get("skip_hosts") or []))
+
+        if profile == "open_source":
+            r2_expr = (
+                f'((ip.src.continent eq "T1" or ip.src.country eq "XX" '
+                f'or ip.src in ${list_name}) and {exempt_clause}{host_guard} and not cf.client.bot)'
+            )
+            r3_expr = f"(ip.src.asnum in {{{asns_expr}}} and {exempt_clause}{host_guard} and not cf.client.bot)"
+            r4_expr = (
+                '((http.user_agent eq "" or http.request.version eq "HTTP/1.0" '
+                'or lower(http.user_agent) contains "python-requests" '
+                'or lower(http.user_agent) contains "python-urllib" '
+                'or lower(http.user_agent) contains "aiohttp" '
+                'or lower(http.user_agent) contains "httpx" '
+                'or lower(http.user_agent) contains "go-http-client" '
+                'or lower(http.user_agent) contains "scrapy" '
+                'or lower(http.user_agent) contains "headlesschrome" '
+                'or lower(http.user_agent) contains "phantomjs" '
+                'or lower(http.user_agent) contains "libwww-perl") '
+                f"and {exempt_clause}{host_guard} and not cf.client.bot)"
+            )
+            return [
+                {
+                    "description": "Block Invalid Methods, Repo Metadata, Exploit Probes & Attack Tools",
+                    "expression": r1_expr,
+                    "action": "block",
+                    "enabled": True,
+                },
+                {
+                    "description": "Challenge Tor, Unknown Geo & IP Threat List (Global Open-Source Access)",
+                    "expression": r2_expr,
+                    "action": "managed_challenge",
+                    "enabled": True,
+                },
+                {
+                    "description": "Challenge High-Abuse Hosting, VPS, VPN & Scanner ASNs",
+                    "expression": r3_expr,
+                    "action": "managed_challenge",
+                    "enabled": True,
+                },
+                {
+                    "description": "Challenge Suspicious Clients (Empty UA, HTTP/1.0 & Scripted Scrapers)",
+                    "expression": r4_expr,
+                    "action": "managed_challenge",
+                    "enabled": True,
+                },
+            ]
+
+        allowed_list = [
+            _validate_wf_country(c, zname)
+            for c in (cfg.get("allowed_countries") or ALLOWED_COUNTRIES)
+        ]
+        countries_expr = " ".join(f'"{c}"' for c in allowed_list)
+        r2_expr = (
+            f'((ip.src.continent eq "T1" or ip.src.country eq "XX" '
+            f'or not ip.src.country in {{{countries_expr}}} '
+            f'or ip.src in ${list_name}) and not cf.client.bot)'
+        )
+        r3_expr = f"(ip.src.asnum in {{{asns_expr}}} and not cf.client.bot)"
+
+        chal_countries = cfg.get("challenge_countries")
+        if chal_countries:
+            c_list = [_validate_wf_country(c, zname) for c in chal_countries]
+            if len(c_list) == 1:
+                r4_expr = f'(ip.src.country eq "{c_list[0]}" and not cf.client.bot)'
+                r4_desc = f"Challenge {c_list[0]} Traffic"
+            else:
+                c_expr = " ".join(f'"{c}"' for c in c_list)
+                r4_expr = f"(ip.src.country in {{{c_expr}}} and not cf.client.bot)"
+                r4_desc = f"Challenge {'/'.join(c_list)} Traffic"
+        else:
+            r4_expr = '(not ip.src.country in {"CA" "US"} and not cf.client.bot)'
+            r4_desc = "Challenge Allied Non-CA/US Traffic"
+
+        curl_clause = 'or lower(http.user_agent) contains "curl/" ' if cfg.get("challenge_curl") else ""
+        r5_expr = (
+            '((http.user_agent eq "" or http.request.version eq "HTTP/1.0" '
+            f"{curl_clause}"
+            'or lower(http.user_agent) contains "python-requests" '
+            'or lower(http.user_agent) contains "python-urllib" '
+            'or lower(http.user_agent) contains "aiohttp" '
+            'or lower(http.user_agent) contains "httpx" '
+            'or lower(http.user_agent) contains "go-http-client" '
+            'or lower(http.user_agent) contains "scrapy" '
+            'or lower(http.user_agent) contains "headlesschrome" '
+            'or lower(http.user_agent) contains "phantomjs" '
+            'or lower(http.user_agent) contains "libwww-perl" '
+            'or lower(http.user_agent) contains "wget/") '
+            f"and {exempt_clause}{host_guard} and not cf.client.bot)"
+        )
+        r5_desc = (
+            "Challenge Suspicious Clients (Empty UA, HTTP/1.0, curl & Scripted Scrapers)"
+            if cfg.get("challenge_curl")
+            else "Challenge Suspicious CA/US Clients (Empty UA, HTTP/1.0 & Scripted Scrapers)"
+        )
         return [
             {
                 "description": "Block Invalid Methods, Repo Metadata, Exploit Probes & Attack Tools",
@@ -513,45 +674,40 @@ def build_waf_rules_bundle(
             },
             {
                 "description": "Block Non-Allowed Countries, Tor, Unknown Geo & IP Threat List",
-                "expression": rule2_expr,
+                "expression": r2_expr,
                 "action": "block",
                 "enabled": True,
             },
             {
                 "description": "Block Global High-Abuse Hosting, VPS, VPN & Scanner ASNs",
-                "expression": rule3_expr,
+                "expression": r3_expr,
                 "action": "block",
                 "enabled": True,
             },
             {
-                "description": "Challenge Allied Non-CA/US Traffic",
-                "expression": rule4_expr,
+                "description": r4_desc,
+                "expression": r4_expr,
                 "action": "managed_challenge",
                 "enabled": True,
             },
             {
-                "description": "Challenge Suspicious CA/US Clients (Empty UA, HTTP/1.0 & Scripted Scrapers)",
-                "expression": rule5_expr,
+                "description": r5_desc,
+                "expression": r5_expr,
                 "action": "managed_challenge",
                 "enabled": True,
             },
         ]
 
     zones: dict[str, list[dict]] = {
-        "default": zone_rules(default_r1),
+        "default": build_zone_rules("default", None, None),
     }
-    for zname, extra_prefixes in sorted((zone_extra_prefixes or {}).items()):
-        cleaned = [p.strip().lower() for p in extra_prefixes if p and p.strip()]
-        if cleaned:
-            for p in cleaned:
-                if not p.startswith("/") or any(
-                    ch in ('"', "\\", "{", "}") or ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in p
-                ):
-                    raise ValueError(f"Invalid Wirefilter character in WAF extra prefix for {zname}: {p!r}")
-            extras = " ".join(f'or starts_with(lower(http.request.uri.path), "{p}")' for p in cleaned)
-            zones[zname] = zone_rules(f"{base_r1} {extras})")
-        else:
-            zones[zname] = zone_rules(default_r1)
+    all_zone_names = sorted(set(zone_extra_prefixes or {}) | set(zone_waf_configs or {}))
+    for zname in all_zone_names:
+        zones[zname] = build_zone_rules(
+            zname,
+            (zone_extra_prefixes or {}).get(zname),
+            (zone_waf_configs or {}).get(zname),
+        )
 
     for zname, rules in zones.items():
         for i, rule in enumerate(rules, 1):
@@ -586,6 +742,7 @@ def build_blocklist(
     topup_reserve: int = 1200,
     list_name: str = "us_ca_untrustworthy",
     zone_extra_prefixes: dict[str, list[str]] | None = None,
+    zone_waf_configs: dict[str, dict] | None = None,
     quiet: bool = False,
 ) -> dict[str, object]:
     if not (1 <= max_items < 10000):
@@ -923,6 +1080,7 @@ def build_blocklist(
         asndrop_count=len(asndrop_allowed),
         hosting_count=len(selected_hosting),
         zone_extra_prefixes=zone_extra_prefixes,
+        zone_waf_configs=zone_waf_configs,
     )
 
     # 4. Build Deduplicated Global Tier 1 + US/CA Tiers 2-4 IP List
@@ -1357,6 +1515,21 @@ def _resolve_cli_zone_options(
     return zone_extras, resolved_list_name
 
 
+def _load_zone_waf_configs(config_path: Path | None) -> dict[str, dict]:
+    if config_path is None:
+        return {}
+    if not config_path.exists():
+        raise FileNotFoundError(f"Config file not found: {config_path}")
+    cfg = json.loads(config_path.read_text(encoding="utf-8"))
+    out: dict[str, dict] = {}
+    for z in cfg.get("zones") or []:
+        zname = (z.get("name") or "").strip()
+        wcfg = z.get("waf")
+        if zname and isinstance(wcfg, dict):
+            out[zname] = dict(wcfg)
+    return out
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Build 5-rule Cloudflare WAF bundle + deduplicated <10,000-item IP threat list."
@@ -1411,6 +1584,7 @@ def main() -> int:
             zone_extra_args=args.zone_extra_paths,
             cli_list_name=args.list_name,
         )
+        zone_waf_cfgs = _load_zone_waf_configs(args.config)
         build_blocklist(
             out_dir=args.out_dir,
             max_items=args.max_items,
@@ -1418,6 +1592,7 @@ def main() -> int:
             topup_reserve=args.topup_reserve,
             list_name=resolved_list_name,
             zone_extra_prefixes=zone_extras,
+            zone_waf_configs=zone_waf_cfgs,
             quiet=args.quiet,
         )
     except Exception as exc:
