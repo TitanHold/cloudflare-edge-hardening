@@ -559,6 +559,56 @@ class TestWave3Hardening(MockServerCase):
             "ceh_hdr_1",
         )
 
+    def test_waf_open_source_and_strict_custom_profiles(self) -> None:
+        bundle = bb.build_waf_rules_bundle(
+            waf_blocked_asns=[14061, 63949],
+            list_name="us_ca_untrustworthy",
+            generated_utc="2026-12-15 00:00:00 UTC",
+            asndrop_count=1,
+            hosting_count=1,
+            zone_extra_prefixes={"strict.example": ["/scripts/"], "oss.example": ["/scripts/"]},
+            zone_waf_configs={
+                "strict.example": {
+                    "profile": "strict",
+                    "allowed_countries": ["CA", "US"],
+                    "challenge_countries": ["US"],
+                    "allow_zaraz_post": False,
+                    "challenge_curl": True,
+                },
+                "oss.example": {
+                    "profile": "open_source",
+                    "allow_post_paths": ["/service/update2"],
+                    "exempt_paths": ["/service/update2"],
+                    "skip_hosts": ["ssh.oss.example"],
+                },
+            },
+        )
+        strict_rules = bundle["zones"]["strict.example"]
+        self.assertEqual(len(strict_rules), 5)
+        self.assertNotIn("/cdn-cgi/zaraz/", strict_rules[0]["expression"])
+        self.assertIn('not ip.src.country in {"CA" "US"}', strict_rules[1]["expression"])
+        self.assertEqual(strict_rules[3]["expression"], '(ip.src.country eq "US" and not cf.client.bot)')
+        self.assertIn('contains "curl/"', strict_rules[4]["expression"])
+
+        oss_rules = bundle["zones"]["oss.example"]
+        self.assertEqual(len(oss_rules), 4)
+        self.assertEqual(oss_rules[0]["action"], "block")
+        self.assertIn("/service/update2", oss_rules[0]["expression"])
+        self.assertEqual([r["action"] for r in oss_rules[1:]], ["managed_challenge"] * 3)
+        self.assertNotIn("not ip.src.country in", oss_rules[1]["expression"])
+        self.assertIn('http.host ne "ssh.oss.example"', oss_rules[1]["expression"])
+        self.assertNotIn('contains "curl/"', oss_rules[3]["expression"])
+
+        with self.assertRaises(ValueError):
+            bb.build_waf_rules_bundle(
+                waf_blocked_asns=[14061],
+                list_name="us_ca_untrustworthy",
+                generated_utc="2026-12-15 00:00:00 UTC",
+                asndrop_count=0,
+                hosting_count=1,
+                zone_waf_configs={"bad.example": {"allowed_countries": ["CAN"]}},
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
