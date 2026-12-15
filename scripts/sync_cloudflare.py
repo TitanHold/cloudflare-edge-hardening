@@ -342,12 +342,18 @@ def tag_managed_rules(rules: list[dict], ref_prefix: str) -> list[dict]:
     return tagged
 
 
-def find_unmanaged_rules(existing: dict | None, desired_rules: list[dict]) -> list[dict]:
+def find_unmanaged_rules(
+    existing: dict | None,
+    desired_rules: list[dict],
+    legacy_descriptions: set[str] | None = None,
+) -> list[dict]:
     """Rules in the live entrypoint that a full-replace PUT of desired_rules would delete
     and that were not created by this toolkit (no ceh_ ref and no matching description)."""
     if not existing:
         return []
     desired_desc = {r.get("description") for r in desired_rules if r.get("description")}
+    if legacy_descriptions:
+        desired_desc |= {d for d in legacy_descriptions if d}
     unmanaged = []
     for rule in existing.get("rules") or []:
         ref = rule.get("ref") or ""
@@ -366,11 +372,12 @@ def guard_entrypoint_put(
     desired_rules: list[dict],
     force: bool,
     label: str,
+    legacy_descriptions: set[str] | None = None,
 ) -> None:
     """Refuse a full-replace entrypoint PUT that would silently delete unmanaged rules,
     unless force=True. Prints what would be removed either way."""
     existing = client.get_phase_entrypoint(scope_path, phase)
-    unmanaged = find_unmanaged_rules(existing, desired_rules)
+    unmanaged = find_unmanaged_rules(existing, desired_rules, legacy_descriptions=legacy_descriptions)
     if not unmanaged:
         return
     lines = "\n".join(

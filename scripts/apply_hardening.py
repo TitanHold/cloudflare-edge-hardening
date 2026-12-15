@@ -71,10 +71,19 @@ def _put_zone_entrypoint(
     ref_prefix: str,
     force: bool,
     label: str,
+    legacy_descriptions: set[str] | None = None,
 ) -> dict:
     """Full-replace PUT of a zone phase entrypoint, refusing to delete unmanaged rules unless forced."""
     payload = dict(payload, rules=tag_managed_rules(payload["rules"], ref_prefix))
-    guard_entrypoint_put(client, f"/zones/{zone_id}", phase, payload["rules"], force, label)
+    guard_entrypoint_put(
+        client,
+        f"/zones/{zone_id}",
+        phase,
+        payload["rules"],
+        force,
+        label,
+        legacy_descriptions=legacy_descriptions,
+    )
     return client.request("PUT", f"/zones/{zone_id}/rulesets/phases/{phase}/entrypoint", payload=payload)["result"]
 
 
@@ -102,6 +111,14 @@ def _apply_managed_headers(client: CloudflareClient, zone_id: str, mh_cfg: dict[
     return client.request("PATCH", f"/zones/{zone_id}/managed_headers", payload=payload)["result"]
 
 
+def _response_headers_legacy_descriptions(headers_cfg: dict[str, str]) -> set[str]:
+    """Recognize pre-ref-tagging two-header descriptions ('Set A and B') alongside 'Set A, B'."""
+    names = list(headers_cfg)
+    if len(names) == 2:
+        return {f"Set {names[0]} and {names[1]}"}
+    return set()
+
+
 def _apply_response_headers(
     client: CloudflareClient, zone_id: str, headers_cfg: dict[str, str], force: bool = False, label: str = ""
 ) -> dict:
@@ -122,7 +139,16 @@ def _apply_response_headers(
             }
         ],
     }
-    return _put_zone_entrypoint(client, zone_id, "http_response_headers_transform", payload, "hdr", force, label)
+    return _put_zone_entrypoint(
+        client,
+        zone_id,
+        "http_response_headers_transform",
+        payload,
+        "hdr",
+        force,
+        label,
+        legacy_descriptions=_response_headers_legacy_descriptions(headers_cfg),
+    )
 
 
 def _apply_rate_limit(
@@ -395,6 +421,12 @@ def _desired_zone_phase_rules(z: dict[str, Any]) -> list[tuple[str, list[dict[st
     return phases
 
 
+def _legacy_zone_phase_descriptions(z: dict[str, Any], phase: str) -> set[str]:
+    if phase == "http_response_headers_transform" and z.get("response_headers"):
+        return _response_headers_legacy_descriptions(z["response_headers"])
+    return set()
+
+
 def _check_live_unmanaged_hardening(
     client: CloudflareClient,
     account_id: str,
@@ -410,7 +442,8 @@ def _check_live_unmanaged_hardening(
         zid = zone_ids[zname]
         for phase, desired in _desired_zone_phase_rules(z):
             existing = client.get_phase_entrypoint(f"/zones/{zid}", phase)
-            unmanaged = find_unmanaged_rules(existing, desired)
+            legacy = _legacy_zone_phase_descriptions(z, phase)
+            unmanaged = find_unmanaged_rules(existing, desired, legacy_descriptions=legacy)
             if unmanaged:
                 findings[f"{zname}:{phase}"] = unmanaged
                 print(f"  [UNMANAGED] {zname} ({phase}): {len(unmanaged)} rule(s):")

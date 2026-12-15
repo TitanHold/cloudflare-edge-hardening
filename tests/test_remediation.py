@@ -523,6 +523,42 @@ class TestWave3Hardening(MockServerCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_legacy_two_header_and_description_recognized_as_managed(self) -> None:
+        self.state.entrypoints["/zones/zone_example_001|http_response_headers_transform"] = {
+            "id": "rs_hdr_legacy",
+            "rules": [
+                {
+                    "id": "legacy_hdr_1",
+                    "ref": "legacy_hdr_1",
+                    "action": "rewrite",
+                    "description": "Set Cross-Origin-Opener-Policy and Cross-Origin-Resource-Policy",
+                }
+            ],
+        }
+        cfg = {
+            "zones": [
+                {
+                    "name": "example.com",
+                    "response_headers": {
+                        "Cross-Origin-Opener-Policy": "same-origin",
+                        "Cross-Origin-Resource-Policy": "same-site",
+                    },
+                }
+            ]
+        }
+        summary = ah.apply_hardening_config(
+            cfg, account_id=ACCOUNT, token=TOKEN, dry_run=True, check_live=True, base_url=self.base_url
+        )
+        self.assertEqual(summary["unmanaged"], {})
+        res = ah.apply_hardening_config(
+            cfg, account_id=ACCOUNT, token=TOKEN, dry_run=False, base_url=self.base_url
+        )
+        self.assertEqual(res["zones"]["example.com"]["response_headers"], "rs_http_response_headers_transform_zone_example_001")
+        self.assertEqual(
+            self.state.entrypoints["/zones/zone_example_001|http_response_headers_transform"]["rules"][0]["ref"],
+            "ceh_hdr_1",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
