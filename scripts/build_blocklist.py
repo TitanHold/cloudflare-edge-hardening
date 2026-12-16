@@ -433,6 +433,8 @@ _WF_COUNTRY_RE = re.compile(r"^[A-Z]{2}$")
 _WF_HOST_RE = re.compile(
     r"^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*$"
 )
+_WF_CTYPE_RE = re.compile(r"^[A-Za-z0-9!#$&^_.+-]+/[A-Za-z0-9!#$&^_.+-]+$")
+RULE3_MAX_CHARS = 4096 - 150  # 3,946 chars (guarantees >= 150-char headroom below Cloudflare's 4,096 cap)
 
 
 def _validate_wf_path(path: str, label: str) -> str:
@@ -454,8 +456,138 @@ def _validate_wf_country(code: str, zname: str) -> str:
 def _validate_wf_host(host: str, zname: str) -> str:
     h = host.strip().lower()
     if not h or len(h) > 253 or not _WF_HOST_RE.match(h):
-        raise ValueError(f"Invalid hostname in skip_hosts for {zname}: {host!r}")
+        raise ValueError(f"Invalid hostname in WAF config for {zname}: {host!r}")
     return h
+
+
+def _validate_wf_content_type(ctype: str, zname: str) -> str:
+    c = ctype.strip().lower()
+    if not _WF_CTYPE_RE.match(c):
+        raise ValueError(f"Invalid content-type in endpoint_exceptions for {zname}: {ctype!r}")
+    return c
+
+
+def _build_endpoint_r1_clauses(zname: str, endpoint_exceptions: list[dict] | None) -> list[str]:
+    clauses: list[str] = []
+    for item in endpoint_exceptions or []:
+        rules = item.get("rules")
+        if rules is not None and 1 not in rules:
+            continue
+        host = _validate_wf_host(str(item["host"]), zname)
+        method_parts: list[str] = []
+
+        post_paths = [
+            _validate_wf_path(str(p), f"endpoint_exceptions.post_paths for {zname}")
+            for p in (item.get("post_paths") or [])
+        ]
+        if post_paths:
+            if len(post_paths) == 1:
+                path_expr = f'http.request.uri.path eq "{post_paths[0]}"'
+            else:
+                path_expr = "http.request.uri.path in {" + " ".join(f'"{p}"' for p in post_paths) + "}"
+            ctypes = [
+                _validate_wf_content_type(str(ct), zname)
+                for ct in (item.get("post_content_types") or [])
+            ]
+            if ctypes:
+                ct_parts = [
+                    f'any(http.request.headers["content-type"][*] contains "{ct}")'
+                    for ct in ctypes
+                ]
+                ct_expr = ct_parts[0] if len(ct_parts) == 1 else f"({' or '.join(ct_parts)})"
+                method_parts.append(f'(http.request.method eq "POST" and {path_expr} and {ct_expr})')
+            else:
+                method_parts.append(f'(http.request.method eq "POST" and {path_expr})')
+
+        patch_prefixes = [
+            _validate_wf_path(str(p), f"endpoint_exceptions.patch_prefixes for {zname}")
+            for p in (item.get("patch_prefixes") or [])
+        ]
+        for pfx in patch_prefixes:
+            method_parts.append(
+                f'(http.request.method eq "PATCH" and starts_with(http.request.uri.path, "{pfx}"))'
+            )
+
+        if item.get("allow_options"):
+            method_parts.append('http.request.method eq "OPTIONS"')
+
+        if not method_parts:
+            continue
+        inner = method_parts[0] if len(method_parts) == 1 else f"({' or '.join(method_parts)})"
+        clauses.append(f'(http.host eq "{host}" and {inner})')
+    return clauses
+
+
+def _build_endpoint_rule_guard(zname: str, endpoint_exceptions: list[dict] | None, rule_num: int) -> str:
+    parts: list[str] = []
+    for item in endpoint_exceptions or []:
+        rules = item.get("rules")
+        if rules is not None and rule_num not in rules:
+            continue
+        paths = [
+            _validate_wf_path(str(p), f"endpoint_exceptions.paths for {zname}")
+            for p in (item.get("paths") or [])
+        ]
+        if not paths:
+            continue
+        host = _validate_wf_host(str(item["host"]), zname)
+        if len(paths) == 1:
+            path_expr = f'http.request.uri.path eq "{paths[0]}"'
+        else:
+            path_expr = "http.request.uri.path in {" + " ".join(f'"{p}"' for p in paths) + "}"
+        parts.append(f' and not (http.host eq "{host}" and {path_expr})')
+    return "".join(parts)
+
+
+def _copy_extra_rules(zname: str, extra_rules: list[dict] | None) -> list[dict]:
+    copied: list[dict] = []
+    for idx, raw_rule in enumerate(extra_rules or [], 1):
+        if not isinstance(raw_rule, dict):
+            raise ValueError(f"extra_rules[{idx}] for {zname} must be an object")
+        for req_key in ("description", "expression", "action"):
+            if not raw_rule.get(req_key):
+                raise ValueError(f"extra_rules[{idx}] for {zname} missing required field {req_key!r}")
+        rule: dict = {
+            "description": str(raw_rule["description"]),
+            "expression": str(raw_rule["expression"]),
+            "action": str(raw_rule["action"]),
+            "enabled": bool(raw_rule.get("enabled", True)),
+        }
+        if raw_rule.get("action_parameters") is not None:
+            rule["action_parameters"] = dict(raw_rule["action_parameters"])
+        if raw_rule.get("ref"):
+            rule["ref"] = str(raw_rule["ref"])
+        copied.append(rule)
+    return copied
+
+
+def trim_rule3_asns(
+    asndrop_allowed: set[int],
+    selected_hosting: list[int],
+    zone_waf_configs: dict[str, dict] | None = None,
+    max_chars: int = RULE3_MAX_CHARS,
+) -> tuple[list[int], list[int]]:
+    """Trim selected_hosting ASNs so the longest composed Rule 3 across default and all configured zones stays <= max_chars."""
+    hosting = list(selected_hosting)
+    while True:
+        waf_blocked_asns = sorted(asndrop_allowed | set(hosting))
+        bundle = build_waf_rules_bundle(
+            waf_blocked_asns=waf_blocked_asns,
+            list_name="us_ca_untrustworthy",
+            generated_utc="1970-01-01 00:00:00 UTC",
+            asndrop_count=len(asndrop_allowed),
+            hosting_count=len(hosting),
+            zone_waf_configs=zone_waf_configs,
+            _enforce_limit=False,
+        )
+        max_r3_len = max(
+            len(rules[2]["expression"])
+            for rules in bundle["zones"].values()
+            if len(rules) >= 3
+        )
+        if max_r3_len <= max_chars or not hosting:
+            return waf_blocked_asns, hosting
+        hosting.pop()
 
 
 def build_waf_rules_bundle(
@@ -466,6 +598,7 @@ def build_waf_rules_bundle(
     hosting_count: int,
     zone_extra_prefixes: dict[str, list[str]] | None = None,
     zone_waf_configs: dict[str, dict] | None = None,
+    _enforce_limit: bool = True,
 ) -> dict:
     asns_expr = " ".join(str(a) for a in sorted(waf_blocked_asns))
     default_discovery_paths = [
@@ -482,6 +615,7 @@ def build_waf_rules_bundle(
         extra_prefixes: list[str] | None = None,
         allow_zaraz_post: bool = True,
         allow_post_paths: list[str] | None = None,
+        endpoint_exceptions: list[dict] | None = None,
     ) -> str:
         post_clauses: list[str] = []
         if allow_zaraz_post:
@@ -493,9 +627,11 @@ def build_waf_rules_bundle(
         post_expr = (
             post_clauses[0] if len(post_clauses) == 1 else f"({' or '.join(post_clauses)})"
         )
+        ep_r1_clauses = _build_endpoint_r1_clauses(zname, endpoint_exceptions)
+        ep_r1_suffix = "".join(f" and not {c}" for c in ep_r1_clauses)
         r1 = (
             '((not http.request.method in {"GET" "HEAD"} '
-            f'and not (http.request.method eq "POST" and {post_expr})) '
+            f'and not (http.request.method eq "POST" and {post_expr}){ep_r1_suffix}) '
             'or lower(http.request.uri.path) in {"/agents.md" "/readme.md" "/.gitignore" "/.gitattributes" "/_headers" "/_redirects" "/.env" "/wp-login.php" "/xmlrpc.php"} '
             'or starts_with(lower(http.request.uri.path), "/.git/") '
             'or starts_with(lower(http.request.uri.path), "/.github/") '
@@ -568,16 +704,28 @@ def build_waf_rules_bundle(
 
         allow_zaraz_post = bool(cfg.get("allow_zaraz_post", True))
         allow_post_paths = list(cfg.get("allow_post_paths") or [])
-        r1_expr = build_r1(zname, extra_prefixes, allow_zaraz_post=allow_zaraz_post, allow_post_paths=allow_post_paths)
+        endpoint_exceptions = list(cfg.get("endpoint_exceptions") or [])
+        extra_rules = _copy_extra_rules(zname, list(cfg.get("extra_rules") or []))
+        r1_expr = build_r1(
+            zname,
+            extra_prefixes,
+            allow_zaraz_post=allow_zaraz_post,
+            allow_post_paths=allow_post_paths,
+            endpoint_exceptions=endpoint_exceptions,
+        )
         exempt_clause = build_exempt_clause(zname, list(cfg.get("exempt_paths") or []))
         host_guard = build_host_guard(zname, list(cfg.get("skip_hosts") or []))
+        ep_r2 = _build_endpoint_rule_guard(zname, endpoint_exceptions, 2)
+        ep_r3 = _build_endpoint_rule_guard(zname, endpoint_exceptions, 3)
+        ep_r4 = _build_endpoint_rule_guard(zname, endpoint_exceptions, 4)
+        ep_r5 = _build_endpoint_rule_guard(zname, endpoint_exceptions, 5)
 
         if profile == "open_source":
             r2_expr = (
                 f'((ip.src.continent eq "T1" or ip.src.country eq "XX" '
-                f'or ip.src in ${list_name}) and {exempt_clause}{host_guard} and not cf.client.bot)'
+                f'or ip.src in ${list_name}) and {exempt_clause}{host_guard}{ep_r2} and not cf.client.bot)'
             )
-            r3_expr = f"(ip.src.asnum in {{{asns_expr}}} and {exempt_clause}{host_guard} and not cf.client.bot)"
+            r3_expr = f"(ip.src.asnum in {{{asns_expr}}} and {exempt_clause}{host_guard}{ep_r3} and not cf.client.bot)"
             r4_expr = (
                 '((http.user_agent eq "" or http.request.version eq "HTTP/1.0" '
                 'or lower(http.user_agent) contains "python-requests" '
@@ -589,9 +737,9 @@ def build_waf_rules_bundle(
                 'or lower(http.user_agent) contains "headlesschrome" '
                 'or lower(http.user_agent) contains "phantomjs" '
                 'or lower(http.user_agent) contains "libwww-perl") '
-                f"and {exempt_clause}{host_guard} and not cf.client.bot)"
+                f"and {exempt_clause}{host_guard}{ep_r4} and not cf.client.bot)"
             )
-            return [
+            rules_out = [
                 {
                     "description": "Block Invalid Methods, Repo Metadata, Exploit Probes & Attack Tools",
                     "expression": r1_expr,
@@ -616,7 +764,8 @@ def build_waf_rules_bundle(
                     "action": "managed_challenge",
                     "enabled": True,
                 },
-            ]
+            ] + extra_rules
+            return rules_out
 
         allowed_list = [
             _validate_wf_country(c, zname)
@@ -626,22 +775,22 @@ def build_waf_rules_bundle(
         r2_expr = (
             f'((ip.src.continent eq "T1" or ip.src.country eq "XX" '
             f'or not ip.src.country in {{{countries_expr}}} '
-            f'or ip.src in ${list_name}) and {exempt_clause}{host_guard} and not cf.client.bot)'
+            f'or ip.src in ${list_name}) and {exempt_clause}{host_guard}{ep_r2} and not cf.client.bot)'
         )
-        r3_expr = f"(ip.src.asnum in {{{asns_expr}}} and {exempt_clause}{host_guard} and not cf.client.bot)"
+        r3_expr = f"(ip.src.asnum in {{{asns_expr}}} and {exempt_clause}{host_guard}{ep_r3} and not cf.client.bot)"
 
         chal_countries = cfg.get("challenge_countries")
         if chal_countries:
             c_list = [_validate_wf_country(c, zname) for c in chal_countries]
             if len(c_list) == 1:
-                r4_expr = f'(ip.src.country eq "{c_list[0]}" and {exempt_clause}{host_guard} and not cf.client.bot)'
+                r4_expr = f'(ip.src.country eq "{c_list[0]}" and {exempt_clause}{host_guard}{ep_r4} and not cf.client.bot)'
                 r4_desc = f"Challenge {c_list[0]} Traffic"
             else:
                 c_expr = " ".join(f'"{c}"' for c in c_list)
-                r4_expr = f"(ip.src.country in {{{c_expr}}} and {exempt_clause}{host_guard} and not cf.client.bot)"
+                r4_expr = f"(ip.src.country in {{{c_expr}}} and {exempt_clause}{host_guard}{ep_r4} and not cf.client.bot)"
                 r4_desc = f"Challenge {'/'.join(c_list)} Traffic"
         else:
-            r4_expr = f'(not ip.src.country in {{"CA" "US"}} and {exempt_clause}{host_guard} and not cf.client.bot)'
+            r4_expr = f'(not ip.src.country in {{"CA" "US"}} and {exempt_clause}{host_guard}{ep_r4} and not cf.client.bot)'
             r4_desc = "Challenge Allied Non-CA/US Traffic"
 
         curl_clause = 'or lower(http.user_agent) contains "curl/" ' if cfg.get("challenge_curl") else ""
@@ -658,7 +807,7 @@ def build_waf_rules_bundle(
             'or lower(http.user_agent) contains "phantomjs" '
             'or lower(http.user_agent) contains "libwww-perl" '
             'or lower(http.user_agent) contains "wget/") '
-            f"and {exempt_clause}{host_guard} and not cf.client.bot)"
+            f"and {exempt_clause}{host_guard}{ep_r5} and not cf.client.bot)"
         )
         r5_desc = (
             "Challenge Suspicious Clients (Empty UA, HTTP/1.0, curl & Scripted Scrapers)"
@@ -696,7 +845,7 @@ def build_waf_rules_bundle(
                 "action": "managed_challenge",
                 "enabled": True,
             },
-        ]
+        ] + extra_rules
 
     zones: dict[str, list[dict]] = {
         "default": build_zone_rules("default", None, None),
@@ -709,12 +858,15 @@ def build_waf_rules_bundle(
             (zone_waf_configs or {}).get(zname),
         )
 
-    for zname, rules in zones.items():
-        for i, rule in enumerate(rules, 1):
-            elen = len(rule["expression"])
-            if elen >= 4096:
-                # Explicit check (not assert) so it still runs under `python -O`.
-                raise ValueError(f"{zname} rule {i} expression is {elen} chars; Cloudflare's limit is < 4096")
+    if _enforce_limit:
+        for zname, rules in zones.items():
+            if len(rules) > 5:
+                raise ValueError(f"{zname} generated {len(rules)} custom WAF rules; Cloudflare Free-plan limit is <= 5")
+            for i, rule in enumerate(rules, 1):
+                elen = len(rule["expression"])
+                if elen >= 4096:
+                    # Explicit check (not assert) so it still runs under `python -O`.
+                    raise ValueError(f"{zname} rule {i} expression is {elen} chars; Cloudflare's limit is < 4096")
 
     return {
         "generated_utc": generated_utc,
@@ -1061,13 +1213,13 @@ def build_blocklist(
     hosting_pool.sort(reverse=True)
     selected_hosting = [x[1] for x in hosting_pool[:250]]
 
-    # Enforce <= 3,600 char expression cap for Rule 3
-    while True:
-        waf_blocked_asns = sorted(asndrop_allowed | set(selected_hosting))
-        r3_test = f"(ip.src.asnum in {{{' '.join(str(a) for a in waf_blocked_asns)}}} and not cf.client.bot)"
-        if len(r3_test) <= 3600 or not selected_hosting:
-            break
-        selected_hosting.pop()
+    # Enforce <= RULE3_MAX_CHARS (3,946) across fully composed Rule 3 on default and all configured zones
+    waf_blocked_asns, selected_hosting = trim_rule3_asns(
+        asndrop_allowed=asndrop_allowed,
+        selected_hosting=selected_hosting,
+        zone_waf_configs=zone_waf_configs,
+        max_chars=RULE3_MAX_CHARS,
+    )
 
     waf_asn_set = set(waf_blocked_asns)
 

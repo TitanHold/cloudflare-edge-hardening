@@ -377,6 +377,112 @@ class TestApplyHardening(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_endpoint_exceptions_extra_rules_and_560_asn_trim(self) -> None:
+        zone_cfg = {
+            "titanhold.ca": {
+                "profile": "open_source",
+                "allow_zaraz_post": False,
+                "skip_hosts": ["agy-ssh.titanhold.ca", "intake.titanhold.ca"],
+                "exempt_paths": ["/.well-known/mta-sts.txt", "/.well-known/agent-intake.json"],
+                "endpoint_exceptions": [
+                    {
+                        "host": "intake.titanhold.ca",
+                        "post_paths": ["/v1/reports", "/mcp"],
+                        "patch_prefixes": ["/v1/admin/reports/"],
+                        "allow_options": True,
+                        "rules": [1],
+                    },
+                    {
+                        "host": "ops.titanhold.ca",
+                        "paths": ["/webhooks/github", "/mcp", "/intake/analyze", "/analytics/export", "/healthz"],
+                        "post_paths": ["/webhooks/github", "/mcp", "/intake/analyze"],
+                        "post_content_types": ["application/json"],
+                        "rules": [1, 2, 3, 4],
+                    },
+                ],
+                "extra_rules": [
+                    {
+                        "ref": "ceh_waf_5",
+                        "description": "Restrict agy-ssh.titanhold.ca",
+                        "action": "block",
+                        "enabled": True,
+                        "expression": '(http.host eq "agy-ssh.titanhold.ca" and not ip.src.country in {"CA" "US"})',
+                    }
+                ],
+            }
+        }
+        asndrop = {10000 + i for i in range(100)}
+        hosting = [20000 + i for i in range(500)]  # 600 total ASNs (>= 560)
+        trimmed_asns, _ = bb.trim_rule3_asns(asndrop, hosting, zone_waf_configs=zone_cfg)
+        bundle = bb.build_waf_rules_bundle(
+            waf_blocked_asns=trimmed_asns,
+            list_name="us_ca_untrustworthy",
+            generated_utc="2026-12-16 00:00:00 UTC",
+            asndrop_count=len(asndrop),
+            hosting_count=len(trimmed_asns) - len(asndrop),
+            zone_waf_configs=zone_cfg,
+        )
+        rules = sc.tag_managed_rules(bundle["zones"]["titanhold.ca"], "waf")
+        self.assertEqual(len(rules), 5)
+        self.assertEqual([r["ref"] for r in rules], ["ceh_waf_1", "ceh_waf_2", "ceh_waf_3", "ceh_waf_4", "ceh_waf_5"])
+        self.assertLessEqual(len(rules[2]["expression"]), bb.RULE3_MAX_CHARS)
+        self.assertIn('http.host eq "intake.titanhold.ca"', rules[0]["expression"])
+        self.assertIn('starts_with(http.request.uri.path, "/v1/admin/reports/")', rules[0]["expression"])
+        self.assertIn('http.host eq "ops.titanhold.ca"', rules[0]["expression"])
+        self.assertIn('any(http.request.headers["content-type"][*] contains "application/json")', rules[0]["expression"])
+        self.assertIn('/.well-known/mta-sts.txt', rules[1]["expression"])
+        self.assertIn('/.well-known/agent-intake.json', rules[1]["expression"])
+        self.assertIn('http.host eq "ops.titanhold.ca"', rules[2]["expression"])
+
+    def test_config_rules_ceh_cfg_1_and_2_and_guard_dropped_ceh_ref(self) -> None:
+        z_cfg = {
+            "name": "titanhold.ca",
+            "rum_config_rule": {
+                "disable_rum_all": True,
+                "bic_exempt_endpoints": [
+                    {"host": "ops.titanhold.ca", "paths": ["/webhooks/github", "/mcp", "/healthz"]},
+                    {"host": "intake.titanhold.ca", "paths": ["/v1/reports", "/mcp"]},
+                ],
+            },
+        }
+        phases = dict(ah._desired_zone_phase_rules(z_cfg))
+        cfg_rules = phases["http_config_settings"]
+        self.assertEqual([r["ref"] for r in cfg_rules], ["ceh_cfg_1", "ceh_cfg_2"])
+        self.assertEqual(cfg_rules[0]["expression"], "true")
+        self.assertEqual(cfg_rules[0]["action_parameters"], {"disable_rum": True})
+        self.assertEqual(cfg_rules[1]["action_parameters"], {"bic": False, "disable_rum": True})
+        self.assertIn('http.host eq "ops.titanhold.ca"', cfg_rules[1]["expression"])
+        self.assertIn('http.host eq "intake.titanhold.ca"', cfg_rules[1]["expression"])
+
+        # Verify guard_entrypoint_put refuses dropping live ceh_waf_5
+        state = MockHardeningState()
+        state.entrypoints["/zones/zone_example_001|http_request_firewall_custom"] = {
+            "id": "rs_live",
+            "rules": [
+                {"id": f"r{i}", "ref": f"ceh_waf_{i}", "action": "block", "description": f"Rule {i}"}
+                for i in range(1, 6)
+            ],
+        }
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), make_mock_handler(state))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            client = sc.CloudflareClient(token="cf_test_token_123456", base_url=f"http://127.0.0.1:{server.server_address[1]}")
+            four_rules = [{"ref": f"ceh_waf_{i}", "description": f"Rule {i}"} for i in range(1, 5)]
+            with self.assertRaises(sc.UnmanagedRulesError) as ctx:
+                sc.guard_entrypoint_put(
+                    client,
+                    "/zones/zone_example_001",
+                    "http_request_firewall_custom",
+                    four_rules,
+                    force=False,
+                    label="example.com",
+                )
+            self.assertIn("ceh_waf_5", str(ctx.exception))
+        finally:
+            server.shutdown()
+            server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
