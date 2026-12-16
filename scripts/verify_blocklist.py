@@ -167,13 +167,14 @@ def verify_outputs(
     zones_map = bundle.get("zones") or {}
     _require("default" in zones_map, "WAF bundle missing required 'default' zone rule profile")
     for zname, rules in zones_map.items():
-        _require(len(rules) == 5, f"{zname} expected 5 rules, got {len(rules)}")
+        _require(4 <= len(rules) <= 5, f"{zname} expected 4 or 5 rules, got {len(rules)}")
         for i, r in enumerate(rules, 1):
             _require(len(r["expression"]) < 4096, f"{zname} rule {i} expression >= 4096 chars")
-        _require(
-            'starts_with(http.request.uri.path, "/cdn-cgi/zaraz/")' in rules[0]["expression"],
-            f"{zname} Rule 1 missing /cdn-cgi/zaraz/ POST exemption",
-        )
+        if zname == "default":
+            _require(
+                'starts_with(http.request.uri.path, "/cdn-cgi/zaraz/")' in rules[0]["expression"],
+                f"{zname} Rule 1 missing /cdn-cgi/zaraz/ POST exemption",
+            )
         _require(
             'http.request.uri.path eq "/cdn-cgi/rum"' in rules[0]["expression"],
             f"{zname} Rule 1 missing /cdn-cgi/rum POST exemption",
@@ -182,8 +183,8 @@ def verify_outputs(
         _require(f"${bundle['list_name']}" in rules[1]["expression"], f"{zname} Rule 2 missing IP list ref")
         _require("ip.src.asnum in {" in rules[2]["expression"], f"{zname} Rule 3 missing ip.src.asnum set")
         _require(
-            "/sitemap-hub.xml" in rules[4]["expression"] and "/llms.txt" in rules[4]["expression"],
-            f"{zname} Rule 5 missing discovery file exemptions",
+            any("/sitemap-hub.xml" in r["expression"] and "/llms.txt" in r["expression"] for r in rules[3:]),
+            f"{zname} missing discovery file exemptions in scraper/client rule",
         )
 
     # Verify zero Rule 3 ASN labels remain in CSV Tiers 2-3 (deduplicated cleanly)

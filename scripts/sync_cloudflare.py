@@ -365,6 +365,23 @@ def find_unmanaged_rules(
     return unmanaged
 
 
+def find_dropped_managed_refs(existing: dict | None, desired_rules: list[dict]) -> list[str]:
+    """Return sorted ceh_-prefixed refs present in live entrypoint that desired_rules would drop."""
+    if not existing:
+        return []
+    live_refs = {
+        str(rule.get("ref"))
+        for rule in (existing.get("rules") or [])
+        if str(rule.get("ref") or "").startswith(MANAGED_REF_PREFIX)
+    }
+    desired_refs = {
+        str(rule.get("ref"))
+        for rule in desired_rules
+        if str(rule.get("ref") or "").startswith(MANAGED_REF_PREFIX)
+    }
+    return sorted(live_refs - desired_refs)
+
+
 def guard_entrypoint_put(
     client: "CloudflareClient",
     scope_path: str,
@@ -374,21 +391,28 @@ def guard_entrypoint_put(
     label: str,
     legacy_descriptions: set[str] | None = None,
 ) -> None:
-    """Refuse a full-replace entrypoint PUT that would silently delete unmanaged rules,
+    """Refuse a full-replace entrypoint PUT that would silently delete unmanaged rules or drop live ceh_ refs,
     unless force=True. Prints what would be removed either way."""
     existing = client.get_phase_entrypoint(scope_path, phase)
     unmanaged = find_unmanaged_rules(existing, desired_rules, legacy_descriptions=legacy_descriptions)
-    if not unmanaged:
+    dropped_refs = find_dropped_managed_refs(existing, desired_rules)
+    if not unmanaged and not dropped_refs:
         return
-    lines = "\n".join(
-        f"    - id={r.get('id')} action={r.get('action')} description={r.get('description')!r}" for r in unmanaged
-    )
+    parts: list[str] = []
+    if unmanaged:
+        lines = "\n".join(
+            f"    - id={r.get('id')} action={r.get('action')} description={r.get('description')!r}" for r in unmanaged
+        )
+        parts.append(f"{len(unmanaged)} unmanaged rule(s):\n{lines}")
+    if dropped_refs:
+        parts.append(f"live managed ceh_ ref(s) missing from desired payload: {', '.join(dropped_refs)}")
+    summary = "; ".join(parts)
     if force:
-        print(f"  [--force] {label}: replacing {phase} will DELETE {len(unmanaged)} rule(s) not managed by this toolkit:\n{lines}")
+        print(f"  [--force] {label}: replacing {phase} will DELETE {summary}")
         return
     raise UnmanagedRulesError(
-        f"{label}: {phase} has {len(unmanaged)} rule(s) not managed by this toolkit that a full-replace PUT "
-        f"would delete:\n{lines}\nAdd them to your config, delete them in the dashboard, or re-run with --force."
+        f"{label}: {phase} full-replace PUT refused — would delete {summary}.\n"
+        "Add them to your config, delete them in the dashboard, or re-run with --force."
     )
 
 

@@ -203,22 +203,32 @@ def _apply_url_rewrites(
     return _put_zone_entrypoint(client, zone_id, "http_request_transform", payload, "rw", force, label)
 
 
-def _apply_rum_config_rule(
-    client: CloudflareClient, zone_id: str, rum_cfg: dict[str, Any], force: bool = False, label: str = ""
-) -> dict | None:
-    allowed_hosts = [_validate_wirefilter_host(str(h)) for h in rum_cfg.get("allow_auto_rum_hosts") or [] if str(h).strip()]
-    if not allowed_hosts:
-        return None
-    if len(allowed_hosts) == 1:
-        expr = f'(http.host ne "{allowed_hosts[0]}")'
-    else:
-        hosts_expr = " ".join(f'"{h}"' for h in allowed_hosts)
-        expr = f"(not http.host in {{{hosts_expr}}})"
-
-    payload = {
-        "name": "Zone Configuration Rules",
-        "description": "Scope zone auto-RUM to explicit hostnames only",
-        "rules": [
+def _build_config_rules(rum_cfg: dict[str, Any]) -> list[dict[str, Any]]:
+    """Build ordered http_config_settings rules (ceh_cfg_1 first, optional ceh_cfg_2 second)."""
+    rules: list[dict[str, Any]] = []
+    disable_rum_all = bool(rum_cfg.get("disable_rum_all"))
+    allowed_hosts = [
+        _validate_wirefilter_host(str(h))
+        for h in (rum_cfg.get("allow_auto_rum_hosts") or [])
+        if str(h).strip()
+    ]
+    if disable_rum_all:
+        rules.append(
+            {
+                "action": "set_config",
+                "action_parameters": {"disable_rum": True},
+                "description": "Disable auto-RUM zone-wide",
+                "enabled": True,
+                "expression": "true",
+            }
+        )
+    elif allowed_hosts:
+        if len(allowed_hosts) == 1:
+            expr = f'(http.host ne "{allowed_hosts[0]}")'
+        else:
+            hosts_expr = " ".join(f'"{h}"' for h in allowed_hosts)
+            expr = f"(not http.host in {{{hosts_expr}}})"
+        rules.append(
             {
                 "action": "set_config",
                 "action_parameters": {"disable_rum": True},
@@ -226,7 +236,47 @@ def _apply_rum_config_rule(
                 "enabled": True,
                 "expression": expr,
             }
-        ],
+        )
+
+    bic_endpoints = rum_cfg.get("bic_exempt_endpoints") or []
+    if bic_endpoints:
+        ep_clauses: list[str] = []
+        ep_hosts: list[str] = []
+        for item in bic_endpoints:
+            host = _validate_wirefilter_host(str(item["host"]))
+            paths = [_validate_wirefilter_path(str(p), "bic_exempt_endpoints.paths") for p in (item.get("paths") or [])]
+            if not paths:
+                raise ValueError(f"bic_exempt_endpoints entry for {host} must specify at least one path")
+            ep_hosts.append(host)
+            if len(paths) == 1:
+                path_expr = f'http.request.uri.path eq "{paths[0]}"'
+            else:
+                paths_expr = " ".join(f'"{p}"' for p in paths)
+                path_expr = f"http.request.uri.path in {{{paths_expr}}}"
+            ep_clauses.append(f'(http.host eq "{host}" and {path_expr})')
+        bic_expr = ep_clauses[0] if len(ep_clauses) == 1 else f"({' or '.join(ep_clauses)})"
+        rules.append(
+            {
+                "action": "set_config",
+                "action_parameters": {"bic": False, "disable_rum": True},
+                "description": f"Disable BIC and auto-RUM on {', '.join(ep_hosts)} API endpoints",
+                "enabled": True,
+                "expression": bic_expr,
+            }
+        )
+    return rules
+
+
+def _apply_config_rules(
+    client: CloudflareClient, zone_id: str, rum_cfg: dict[str, Any], force: bool = False, label: str = ""
+) -> dict | None:
+    rules = _build_config_rules(rum_cfg)
+    if not rules:
+        return None
+    payload = {
+        "name": "Zone Configuration Rules",
+        "description": "Enforce zone auto-RUM and endpoint BIC configuration",
+        "rules": rules,
     }
     try:
         return _put_zone_entrypoint(client, zone_id, "http_config_settings", payload, "cfg", force, label)
@@ -235,6 +285,9 @@ def _apply_rum_config_rule(
             raise
         create_payload = dict(payload, rules=tag_managed_rules(payload["rules"], "cfg"), kind="zone", phase="http_config_settings")
         return client.request("POST", f"/zones/{zone_id}/rulesets", payload=create_payload)["result"]
+
+
+_apply_rum_config_rule = _apply_config_rules
 
 
 def _apply_caa_records(client: CloudflareClient, zone_id: str, zone_name: str, desired: list[dict[str, str]]) -> int:
@@ -410,14 +463,9 @@ def _desired_zone_phase_rules(z: dict[str, Any]) -> list[tuple[str, list[dict[st
         ]
         phases.append(("http_request_transform", tag_managed_rules(rw_rules, "rw")))
     if z.get("rum_config_rule"):
-        allowed = [h.strip() for h in z["rum_config_rule"].get("allow_auto_rum_hosts") or [] if h.strip()]
-        if allowed:
-            phases.append(
-                (
-                    "http_config_settings",
-                    tag_managed_rules([{"description": f"Disable zone auto-RUM outside {', '.join(allowed)}"}], "cfg"),
-                )
-            )
+        cfg_rules = _build_config_rules(z["rum_config_rule"])
+        if cfg_rules:
+            phases.append(("http_config_settings", tag_managed_rules(cfg_rules, "cfg")))
     return phases
 
 
@@ -578,7 +626,7 @@ def apply_hardening_config(
             zres["url_rewrites"] = len(z["url_rewrites"])
             _apply_url_rewrites(client, zid, z["url_rewrites"], force, zname)
         if z.get("rum_config_rule"):
-            res_rum = _apply_rum_config_rule(client, zid, z["rum_config_rule"], force, zname)
+            res_rum = _apply_config_rules(client, zid, z["rum_config_rule"], force, zname)
             zres["rum_config_rule"] = res_rum.get("id") if res_rum else None
         if z.get("caa_records"):
             zres["caa_created"] = _apply_caa_records(client, zid, zname, z["caa_records"])
