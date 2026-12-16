@@ -3,6 +3,8 @@ output/
 
 # Local personal Cloudflare config (copy from config.example.json)
 config.json
+config.*.json
+!config.example.json
 .env
 
 # Python bytecode & test caches
