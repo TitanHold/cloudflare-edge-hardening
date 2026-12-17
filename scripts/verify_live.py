@@ -61,6 +61,66 @@ def fetch_http(
         return 0, {}, f"network error: {reason}"
 
 
+PROBE_PASS = "PASS"
+PROBE_CHALLENGED = "CHALLENGED"
+PROBE_FAIL = "FAIL"
+
+
+def normalize_probe_url(raw: str) -> str:
+    raw = raw.strip()
+    if raw.startswith(("http://", "https://")):
+        return raw.rstrip("/") + "/"
+    return f"https://{raw.strip('/')}/"
+
+
+def classify_probe(status: int, headers: dict[str, str], expect_csp: bool = True) -> tuple[str, str]:
+    """Pure three-way verdict for a post-deploy probe response.
+
+    PASS       - HTTP 200 with HSTS + nosniff (+ CSP when expect_csp).
+    CHALLENGED - Cloudflare answered with a managed challenge (`cf-mitigated: challenge`).
+                 The WAF is working as designed; an HTTP client cannot prove the site is
+                 reachable for real browsers, so the result is inconclusive, never a failure.
+    FAIL       - anything else (network error, 4xx/5xx without a challenge, missing headers).
+    """
+    if status == 0:
+        return PROBE_FAIL, "network error / unreachable"
+    if headers.get("cf-mitigated", "").lower() == "challenge":
+        return PROBE_CHALLENGED, f"WAF managed challenge (status={status}); confirm in a real browser"
+    if status != 200:
+        return PROBE_FAIL, f"unexpected status={status}"
+    missing: list[str] = []
+    if "max-age=" not in headers.get("strict-transport-security", ""):
+        missing.append("hsts")
+    if headers.get("x-content-type-options", "").lower() != "nosniff":
+        missing.append("nosniff")
+    if expect_csp and not headers.get("content-security-policy", "").strip():
+        missing.append("csp")
+    if missing:
+        return PROBE_FAIL, f"status=200 but missing headers: {', '.join(missing)}"
+    return PROBE_PASS, "status=200 with required security headers"
+
+
+def probe_domains(urls: list[str], expect_csp: bool = True) -> list[dict[str, Any]]:
+    """Read-only GET probe of each URL (no mutation, no rollback)."""
+    ts = int(time.time())
+    out: list[dict[str, Any]] = []
+    for raw in urls:
+        url = normalize_probe_url(raw)
+        status, hdrs, _ = fetch_http(f"{url}?cb={ts}")
+        verdict, detail = classify_probe(status, hdrs, expect_csp=expect_csp)
+        out.append({"url": url, "status": status, "verdict": verdict, "detail": detail})
+    return out
+
+
+def probe_exit_code(results: list[dict[str, Any]]) -> int:
+    """0 = all PASS, 1 = any FAIL, 2 = no FAIL but at least one CHALLENGED (inconclusive)."""
+    if any(r["verdict"] == PROBE_FAIL for r in results):
+        return 1
+    if any(r["verdict"] == PROBE_CHALLENGED for r in results):
+        return 2
+    return 0
+
+
 def verify_live(
     urls: list[str] | None = None,
     config: dict[str, Any] | None = None,
@@ -148,7 +208,35 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Run live HTTP verification checks against Cloudflare-hardened zones.")
     parser.add_argument("--config", type=Path, default=None, help="Optional JSON config file")
     parser.add_argument("--url", action="append", default=None, help="Standalone URL to verify cleanly (repeatable)")
+    parser.add_argument(
+        "--probe",
+        action="store_true",
+        help="Lightweight read-only post-deploy probe (PASS / CHALLENGED / FAIL per URL). "
+        "Exit 0 all pass, 1 any fail, 2 inconclusive (WAF challenge only). Never rolls back.",
+    )
+    parser.add_argument("--no-csp", action="store_true", help="With --probe: do not require a Content-Security-Policy header")
+    parser.add_argument("--json", action="store_true", help="With --probe: emit machine-readable JSON")
     args = parser.parse_args()
+
+    if args.probe:
+        try:
+            cfg_p = json.loads(args.config.read_text(encoding="utf-8")) if args.config else None
+            targets = list(args.url or [])
+            if cfg_p:
+                targets += [z["name"] for z in cfg_p.get("zones") or [] if z.get("name")]
+            if not targets:
+                raise ValueError("--probe needs --url <host> (repeatable) or --config <config.json>")
+            probe_results = probe_domains(targets, expect_csp=not args.no_csp)
+            code = probe_exit_code(probe_results)
+            if args.json:
+                print(json.dumps({"exit_code": code, "results": probe_results}, indent=2))
+            else:
+                for r in probe_results:
+                    print(f"[{r['verdict']}] {r['url']} status={r['status']}: {r['detail']}")
+            return code
+        except Exception as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
 
     try:
         cfg = json.loads(args.config.read_text(encoding="utf-8")) if args.config else None
