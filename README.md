@@ -29,6 +29,21 @@ Overcomes Cloudflare Dashboard's 100-line CSV upload limit and Free-plan quotas 
 ### 3. Live Edge Verification (`scripts/verify_live.py`)
 Probes live endpoints after deployment to verify HTTP status codes, security headers, WAF block/challenge behavior, discovery exemptions, optional Zaraz/RUM integrity (single beacon check), and `*.pages.dev` canonical redirects.
 
+**Lightweight post-deploy probe (`--probe`):** a read-only `GET` per host that returns one verdict per URL and an automation-friendly exit code. It never changes Cloudflare state and never rolls anything back; a failure is reported for a human to act on.
+
+```bash
+python scripts/verify_live.py --probe --url paolucci.ca --url farm.paolucci.ca [--json] [--no-csp]
+python scripts/verify_live.py --probe --config config.json   # probes every zone in the config
+```
+
+| Verdict | Meaning |
+| --- | --- |
+| `PASS` | HTTP 200 with HSTS, `nosniff`, and a `Content-Security-Policy` header |
+| `CHALLENGED` | Cloudflare answered with `cf-mitigated: challenge` (the WAF is working). An HTTP client cannot prove real-browser reachability, so this is inconclusive, not a failure |
+| `FAIL` | Network error, any other non-200 status, or missing required headers |
+
+Exit codes: `0` all `PASS`, `1` any `FAIL`, `2` no `FAIL` but at least one `CHALLENGED`.
+
 ---
 
 ## Quick Start
