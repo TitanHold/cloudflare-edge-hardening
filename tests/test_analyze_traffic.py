@@ -217,6 +217,27 @@ class TestAnalyzeTraffic(unittest.TestCase):
             self.assertEqual(mock_gql.call_count, 2)
             self.assertEqual(mock_gql.call_args_list[1][0][2]["until"], "2026-12-17T11:00:00Z")
 
+    def test_rule1_includes_mta_sts_lock_wp_json_ds_store_l9scan_and_url_ua(self) -> None:
+        import build_blocklist as bb
+
+        bundle = bb.build_waf_rules_bundle(
+            waf_blocked_asns=[14061],
+            list_name="us_ca_untrustworthy",
+            generated_utc="2026-12-18 01:00:00 UTC",
+            asndrop_count=1,
+            hosting_count=0,
+            zone_waf_configs={"example.org": {"profile": "open_source", "allow_zaraz_post": False}},
+        )
+        r1 = bundle["zones"]["example.org"][0]["expression"]
+        self.assertLess(len(r1), 4096)
+        self.assertIn('starts_with(http.host, "mta-sts.") and http.request.uri.path ne "/.well-known/mta-sts.txt"', r1)
+        self.assertIn('lower(http.request.uri.path) contains "/wp-json"', r1)
+        self.assertIn('lower(http.request.uri.path) contains "/wp-admin"', r1)
+        self.assertIn('lower(http.request.uri.path) contains "/.ds_store"', r1)
+        self.assertIn('lower(http.user_agent) contains "l9scan"', r1)
+        self.assertIn('starts_with(lower(http.user_agent), "http://")', r1)
+        self.assertIn('starts_with(lower(http.user_agent), "https://")', r1)
+
 
 if __name__ == "__main__":
     unittest.main()

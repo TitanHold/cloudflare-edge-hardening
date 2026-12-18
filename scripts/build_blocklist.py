@@ -632,13 +632,16 @@ def build_waf_rules_bundle(
         r1 = (
             '((not http.request.method in {"GET" "HEAD"} '
             f'and not (http.request.method eq "POST" and {post_expr}){ep_r1_suffix}) '
-            'or lower(http.request.uri.path) in {"/agents.md" "/readme.md" "/.gitignore" "/.gitattributes" "/_headers" "/_redirects" "/.env" "/wp-login.php" "/xmlrpc.php"} '
+            'or (starts_with(http.host, "mta-sts.") and http.request.uri.path ne "/.well-known/mta-sts.txt") '
+            'or lower(http.request.uri.path) in {"/agents.md" "/readme.md" "/.gitignore" "/.gitattributes" "/_headers" "/_redirects" "/.env" "/.ds_store" "/wp-login.php" "/xmlrpc.php"} '
             'or starts_with(lower(http.request.uri.path), "/.git/") '
             'or starts_with(lower(http.request.uri.path), "/.github/") '
             'or starts_with(lower(http.request.uri.path), "/.wrangler/") '
-            'or starts_with(lower(http.request.uri.path), "/wp-admin") '
-            'or starts_with(lower(http.request.uri.path), "/wp-content") '
-            'or starts_with(lower(http.request.uri.path), "/wp-includes") '
+            'or lower(http.request.uri.path) contains "/.ds_store" '
+            'or lower(http.request.uri.path) contains "/wp-admin" '
+            'or lower(http.request.uri.path) contains "/wp-content" '
+            'or lower(http.request.uri.path) contains "/wp-includes" '
+            'or lower(http.request.uri.path) contains "/wp-json" '
             'or starts_with(lower(http.request.uri.path), "/phpmyadmin") '
             'or starts_with(lower(http.request.uri.path), "/cgi-bin/") '
             'or starts_with(lower(http.request.uri.path), "/vendor/phpunit") '
@@ -664,7 +667,10 @@ def build_waf_rules_bundle(
             'or lower(http.user_agent) contains "gobuster" '
             'or lower(http.user_agent) contains "dirbuster" '
             'or lower(http.user_agent) contains "ffuf" '
-            'or lower(http.user_agent) contains "wpscan"'
+            'or lower(http.user_agent) contains "wpscan" '
+            'or lower(http.user_agent) contains "l9scan" '
+            'or starts_with(lower(http.user_agent), "http://") '
+            'or starts_with(lower(http.user_agent), "https://")'
         )
         cleaned = [p.strip().lower() for p in (extra_prefixes or []) if p and p.strip()]
         if cleaned:
