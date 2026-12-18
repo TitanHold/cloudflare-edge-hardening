@@ -1,0 +1,222 @@
+"""Unit tests for scripts/analyze_traffic.py (PII-free WAF & slip-through pattern analyzer)."""
+
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+from pathlib import Path
+import unittest
+from unittest.mock import patch
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT / "scripts"))
+
+import analyze_traffic as at  # noqa: E402
+
+
+class TestAnalyzeTraffic(unittest.TestCase):
+    def test_graphql_queries_never_select_client_ip(self) -> None:
+        for name, query in [
+            ("FW_PAGE_QUERY", at.FW_PAGE_QUERY),
+            ("HTTP_1H_QUERY", at.HTTP_1H_QUERY),
+            ("RUM_QUERY", at.RUM_QUERY),
+            ("ACCESS_FAIL_QUERY", at.ACCESS_FAIL_QUERY),
+        ]:
+            self.assertNotIn("clientip", query.lower(), f"{name} must stay strictly PII-free")
+
+    def test_classify_exploit_paths_and_suspicious_uas(self) -> None:
+        self.assertEqual(at.classify_exploit_path("/wordpress/wp-json/batch/v1"), "wp-json")
+        self.assertEqual(at.classify_exploit_path("/wp-admin/install.php"), "wp-admin/content/includes")
+        self.assertEqual(at.classify_exploit_path("/.env"), "dotenv/secret")
+        self.assertEqual(at.classify_exploit_path("/index.php"), "php-probe")
+        self.assertIsNone(at.classify_exploit_path("/posts/hello-world/"))
+
+        self.assertEqual(at.classify_suspicious_ua(""), "empty-ua")
+        self.assertEqual(at.classify_suspicious_ua("http://example.org/wp-admin/install.php"), "url-in-ua")
+        self.assertEqual(at.classify_suspicious_ua("Mozilla/5.0 (l9scan/2.0)"), "l9scan")
+        self.assertEqual(at.classify_suspicious_ua("python-requests/2.34.2"), "script-client")
+        self.assertIsNone(at.classify_suspicious_ua("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0"))
+
+    def test_utility_host_misuse_detection(self) -> None:
+        self.assertFalse(at.is_utility_host_misuse("mta-sts.titanhold.ca", "/.well-known/mta-sts.txt"))
+        self.assertTrue(at.is_utility_host_misuse("mta-sts.titanhold.ca", "/"))
+        self.assertTrue(at.is_utility_host_misuse("mta-sts.paolucci.ca", "/app.js"))
+        self.assertFalse(at.is_utility_host_misuse("titanhold.ca", "/"))
+
+    def test_analyze_zone_firewall_detects_gaps_bypasses_bursts_and_unlisted_asns(self) -> None:
+        events = []
+        # 30 managed_challenge events hitting /wp-json/batch/v1 from an unlisted ASN
+        for i in range(30):
+            events.append(
+                {
+                    "datetime": f"2026-12-17T10:{i:02d}:00Z",
+                    "action": "managed_challenge",
+                    "source": "firewallCustom",
+                    "ruleId": "r3",
+                    "clientAsn": 218785,
+                    "clientASNDescription": "TC DATACENTER LIMITED",
+                    "clientCountryName": "PL",
+                    "clientRequestHTTPHost": "titaniumos.org",
+                    "clientRequestHTTPMethodName": "GET",
+                    "clientRequestPath": "/wp-json/batch/v1",
+                    "userAgent": "Mozilla/5.0 (l9scan/2.0)",
+                }
+            )
+        # 25 challenge solves/bypasses on mta-sts.paolucci.ca
+        for i in range(25):
+            events.append(
+                {
+                    "datetime": f"2026-12-17T11:{i:02d}:00Z",
+                    "action": "managed_challenge_interactive_solved" if i < 5 else "managed_challenge_bypassed",
+                    "source": "firewallCustom",
+                    "ruleId": "r4",
+                    "clientAsn": 14618,
+                    "clientASNDescription": "Amazon.com, Inc.",
+                    "clientCountryName": "US",
+                    "clientRequestHTTPHost": "mta-sts.paolucci.ca",
+                    "clientRequestHTTPMethodName": "GET",
+                    "clientRequestPath": "/",
+                    "userAgent": "",
+                }
+            )
+        # Low-baseline hours so hour 10 triggers burst detector (>3x median & >=20)
+        for hr in (12, 13, 14, 15):
+            events.append(
+                {
+                    "datetime": f"2026-12-17T{hr:02d}:00:00Z",
+                    "action": "block",
+                    "source": "firewallCustom",
+                    "ruleId": "r1",
+                    "clientAsn": 14618,
+                    "clientASNDescription": "Amazon.com, Inc.",
+                    "clientCountryName": "US",
+                    "clientRequestHTTPHost": "titaniumos.org",
+                    "clientRequestHTTPMethodName": "GET",
+                    "clientRequestPath": "/robots.txt",
+                    "userAgent": "sqlmap/1.8",
+                }
+            )
+
+        res = at.analyze_zone_firewall("titaniumos.org", events, known_asns={14618}, truncated=False)
+        self.assertEqual(res["total_events"], 59)
+        self.assertEqual(res["rule1_escalation_gaps"][0]["signature"], "wp-json")
+        self.assertEqual(res["rule1_escalation_gaps"][0]["events"], 30)
+        self.assertEqual(res["unlisted_offender_asns"][0]["asn"], 218785)
+        self.assertEqual(res["unlisted_offender_asns"][0]["events"], 30)
+        self.assertTrue(len(res["challenge_bypasses_and_solves"]) >= 2)
+        self.assertEqual(res["discovery_false_positives"][0]["path"], "/robots.txt")
+        self.assertEqual(res["utility_host_misuse"][0]["host"], "mta-sts.paolucci.ca")
+        self.assertTrue(any(b["hour"] == "2026-12-17T10Z" for b in res["hourly_bursts"]))
+
+    def test_analyze_zone_http_slipthrough_and_recommendations(self) -> None:
+        http_groups = [
+            {
+                "dimensions": {"datetime": "2026-12-17T10:00:00Z"},
+                "sum": {
+                    "requests": 1500,
+                    "cachedRequests": 120,
+                    "threats": 5,
+                    "responseStatusMap": [
+                        {"edgeResponseStatus": 200, "requests": 600},
+                        {"edgeResponseStatus": 404, "requests": 240},
+                        {"edgeResponseStatus": 429, "requests": 180},
+                        {"edgeResponseStatus": 522, "requests": 4},
+                        {"edgeResponseStatus": 403, "requests": 476},
+                    ],
+                    "countryMap": [
+                        {"clientCountryName": "CA", "requests": 200, "threats": 0},
+                        {"clientCountryName": "BE", "requests": 900, "threats": 2},
+                        {"clientCountryName": "CN", "requests": 150, "threats": 0},
+                    ],
+                    "threatPathingMap": [],
+                },
+            }
+        ]
+        fw_summary = {
+            "total_events": 100,
+            "truncated": False,
+            "actions": {"block": 80, "managed_challenge": 20},
+            "sources": {"firewallCustom": 100},
+            "by_country": {"BE": 40, "CN": 0},
+            "top_asns": [],
+            "unlisted_offender_asns": [{"asn": 218785, "org": "TC DATACENTER", "country": "PL", "events": 80}],
+            "top_action_paths": [],
+            "suspicious_uas": [],
+            "challenge_bypasses_and_solves": [],
+            "rule1_escalation_gaps": [{"signature": "wp-json", "action": "managed_challenge", "path": "/wp-json/batch/v1", "events": 20}],
+            "discovery_false_positives": [],
+            "utility_host_misuse": [],
+            "hourly_bursts": [],
+        }
+
+        http_res = at.analyze_zone_http_slipthrough("guap.ca", http_groups, fw_summary, profile="open_source")
+        self.assertEqual(http_res["cache_hit_pct"], 8.0)
+        self.assertEqual(http_res["status_summary"]["429"], 180)
+        self.assertEqual(http_res["status_summary"]["522"], 4)
+        countries = {c["country"] for c in http_res["country_slip_candidates"]}
+        self.assertIn("BE", countries)
+        self.assertIn("CN", countries)
+
+        rum_res = at.analyze_rum_slipthrough(
+            [
+                {"sum": {"visits": 50}, "count": 50, "dimensions": {"requestHost": "mta-sts.guap.ca", "requestPath": "/", "countryName": "US", "userAgentBrowser": "Chrome", "bot": 0}},
+                {"sum": {"visits": 4}, "count": 4, "dimensions": {"requestHost": "guap.ca", "requestPath": "/", "countryName": "US", "userAgentBrowser": "ChromeHeadless", "bot": 1}},
+                {"sum": {"visits": 2}, "count": 2, "dimensions": {"requestHost": "paolucci.ca", "requestPath": "/", "countryName": "DE", "userAgentBrowser": "Chrome", "bot": 0}},
+            ],
+            strict_hosts={"paolucci.ca"},
+        )
+        self.assertEqual(rum_res["utility_host_pollution_visits"], 50)
+        self.assertEqual(len(rum_res["headless_or_bot_rows"]), 1)
+        self.assertEqual(len(rum_res["strict_geo_slip_rows"]), 1)
+
+        recs = at.build_recommendations(
+            {"guap.ca": {"firewall": fw_summary, "http": http_res}},
+            rum_report=rum_res,
+            access_report=at.analyze_access_failures(
+                [{"count": 30, "dimensions": {"appId": "app-1", "country": "US", "hasWarpEnabled": 1}}]
+            ),
+        )
+        codes = {r["code"] for r in recs}
+        self.assertIn("RATE_LIMIT_FLOOD_SLIPTHROUGH", codes)
+        self.assertIn("RULE1_EXPLOIT_PATH_GAP", codes)
+        self.assertIn("MTA_STS_HOST_EXPOSURE", codes)
+        self.assertIn("UNLISTED_OFFENDER_ASNS", codes)
+        self.assertIn("ORIGIN_HTTP_522_TIMEOUTS", codes)
+        self.assertIn("ACCESS_WARP_GEO_FAILURES", codes)
+
+        md = at.render_markdown_report(
+            {
+                "meta": {"generated_utc": "2026-12-18T01:00:00Z", "since_iso": "2026-12-15T01:00:00Z", "until_iso": "2026-12-18T01:00:00Z", "hours": 72},
+                "recommendations": recs,
+                "zones": {"guap.ca": {"firewall": fw_summary, "http": http_res}},
+                "rum": rum_res,
+                "access_failures": {"total_failed": 30, "non_expected_country_failed": 30, "warp_enabled_failed": 30, "breakdown": []},
+            }
+        )
+        self.assertIn("RATE_LIMIT_FLOOD_SLIPTHROUGH", md)
+        self.assertIn("mta-sts.*", md)
+
+    def test_extract_asns_from_waf_bundle_and_pagination(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            bundle = Path(td) / "waf_rules.json"
+            bundle.write_text(
+                json.dumps({"zones": {"z": [{"expression": "(ip.src.asnum in {14061 16509 396982})"}]}}),
+                encoding="utf-8",
+            )
+            self.assertEqual(at.extract_asns_from_waf_bundle(bundle), {14061, 16509, 396982})
+
+        pages = [
+            {"viewer": {"zones": [{"firewallEventsAdaptive": [{"datetime": "2026-12-17T12:00:00Z"}, {"datetime": "2026-12-17T11:00:00Z"}]}]}},
+            {"viewer": {"zones": [{"firewallEventsAdaptive": [{"datetime": "2026-12-17T10:00:00Z"}]}]}},
+        ]
+        with patch.object(at, "gql_request", side_effect=pages) as mock_gql:
+            evs, trunc = at.fetch_paginated_firewall_events("tok", "zid", "2026-12-17T00:00:00Z", "2026-12-17T13:00:00Z", max_events=10, page_size=2)
+            self.assertEqual(len(evs), 3)
+            self.assertFalse(trunc)
+            self.assertEqual(mock_gql.call_count, 2)
+            self.assertEqual(mock_gql.call_args_list[1][0][2]["until"], "2026-12-17T11:00:00Z")
+
+
+if __name__ == "__main__":
+    unittest.main()
