@@ -391,7 +391,7 @@ class TestApplyHardening(unittest.TestCase):
             "titanhold.ca": {
                 "profile": "open_source",
                 "allow_zaraz_post": False,
-                "skip_hosts": ["agy-ssh.titanhold.ca", "intake.titanhold.ca", "mcp-gemini.titanhold.ca"],
+                "skip_hosts": ["agy-ssh.titanhold.ca", "intake.titanhold.ca", "mcp-gemini.titanhold.ca", "mcp-eng.titanhold.ca"],
                 "exempt_paths": ["/.well-known/mta-sts.txt", "/.well-known/agent-intake.json"],
                 "endpoint_exceptions": [
                     {
@@ -416,14 +416,19 @@ class TestApplyHardening(unittest.TestCase):
                         "allowed_paths_only": mcp_gemini_paths,
                         "rules": [1],
                     },
+                    {
+                        "host": "mcp-eng.titanhold.ca",
+                        "allow_methods": ["POST", "DELETE", "OPTIONS"],
+                        "rules": [1],
+                    },
                 ],
                 "extra_rules": [
                     {
                         "ref": "ceh_waf_5",
-                        "description": "Restrict agy-ssh and mcp-gemini",
+                        "description": "Restrict agy-ssh, mcp-eng, and mcp-gemini",
                         "action": "block",
                         "enabled": True,
-                        "expression": '((http.host eq "agy-ssh.titanhold.ca" and not ip.src.country in {"CA" "US"}) or (http.host eq "mcp-gemini.titanhold.ca" and not ip.src.asnum in {15169 19527 36040 396982}))',
+                        "expression": '((http.host in {"agy-ssh.titanhold.ca" "mcp-eng.titanhold.ca"} and (not ip.src.asnum in {812 3602 6327 13335 15169 19527 36040 132892 209242 395747 396982} or not ip.src.country in {"CA" "US"})) or (http.host eq "mcp-gemini.titanhold.ca" and not ip.src.asnum in {15169 19527 36040 396982}))',
                     }
                 ],
             }
@@ -452,7 +457,11 @@ class TestApplyHardening(unittest.TestCase):
         self.assertIn('(http.request.method eq "POST" and http.request.uri.path eq "/oauth/authorize")', rules[0]["expression"])
         self.assertIn('(http.request.method eq "DELETE" and http.request.uri.path eq "/mcp")', rules[0]["expression"])
         self.assertIn('(http.host eq "mcp-gemini.titanhold.ca" and not http.request.uri.path in {', rules[0]["expression"])
+        self.assertIn('(http.host eq "mcp-eng.titanhold.ca" and http.request.method in {"POST" "DELETE" "OPTIONS"})', rules[0]["expression"])
         self.assertIn('"mcp-gemini.titanhold.ca"', rules[1]["expression"])
+        self.assertIn('"mcp-eng.titanhold.ca"', rules[1]["expression"])
+        self.assertIn('"mcp-eng.titanhold.ca"', rules[2]["expression"])
+        self.assertIn('"mcp-eng.titanhold.ca"', rules[4]["expression"])
         self.assertIn('/.well-known/mta-sts.txt', rules[1]["expression"])
         self.assertIn('/.well-known/agent-intake.json', rules[1]["expression"])
         self.assertIn('http.host eq "ops.titanhold.ca"', rules[2]["expression"])
@@ -466,6 +475,7 @@ class TestApplyHardening(unittest.TestCase):
                     {"host": "ops.titanhold.ca", "paths": ["/webhooks/github", "/mcp", "/healthz"]},
                     {"host": "intake.titanhold.ca", "paths": ["/v1/reports", "/mcp"]},
                     {"host": "mcp-gemini.titanhold.ca", "paths": ["/.well-known/oauth-authorization-server", "/oauth/token", "/mcp"]},
+                    {"host": "mcp-eng.titanhold.ca", "all_paths": True},
                 ],
             },
         }
@@ -478,6 +488,7 @@ class TestApplyHardening(unittest.TestCase):
         self.assertIn('http.host eq "ops.titanhold.ca"', cfg_rules[1]["expression"])
         self.assertIn('http.host eq "intake.titanhold.ca"', cfg_rules[1]["expression"])
         self.assertIn('http.host eq "mcp-gemini.titanhold.ca"', cfg_rules[1]["expression"])
+        self.assertIn('or http.host eq "mcp-eng.titanhold.ca")', cfg_rules[1]["expression"])
 
         # Verify guard_entrypoint_put refuses dropping live ceh_waf_5
         state = MockHardeningState()

@@ -533,6 +533,21 @@ def _build_endpoint_r1_clauses(zname: str, endpoint_exceptions: list[dict] | Non
         if item.get("allow_options"):
             method_parts.append('http.request.method eq "OPTIONS"')
 
+        raw_methods = item.get("allow_methods") or []
+        if raw_methods:
+            valid_methods = {"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}
+            methods: list[str] = []
+            for m in raw_methods:
+                ms = str(m).strip().upper()
+                if ms not in valid_methods:
+                    raise ValueError(f"Invalid HTTP method in endpoint_exceptions.allow_methods for {zname}: {m!r}")
+                if ms not in methods:
+                    methods.append(ms)
+            if len(methods) == 1:
+                method_parts.append(f'http.request.method eq "{methods[0]}"')
+            else:
+                method_parts.append("http.request.method in {" + " ".join(f'"{m}"' for m in methods) + "}")
+
         if not method_parts:
             continue
         inner = method_parts[0] if len(method_parts) == 1 else f"({' or '.join(method_parts)})"
