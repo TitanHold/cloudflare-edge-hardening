@@ -499,6 +499,28 @@ def _build_endpoint_r1_clauses(zname: str, endpoint_exceptions: list[dict] | Non
             else:
                 method_parts.append(f'(http.request.method eq "POST" and {path_expr})')
 
+        any_ct_post_paths = [
+            _validate_wf_path(str(p), f"endpoint_exceptions.any_ct_post_paths for {zname}")
+            for p in (item.get("any_ct_post_paths") or [])
+        ]
+        if any_ct_post_paths:
+            if len(any_ct_post_paths) == 1:
+                ap_expr = f'http.request.uri.path eq "{any_ct_post_paths[0]}"'
+            else:
+                ap_expr = "http.request.uri.path in {" + " ".join(f'"{p}"' for p in any_ct_post_paths) + "}"
+            method_parts.append(f'(http.request.method eq "POST" and {ap_expr})')
+
+        delete_paths = [
+            _validate_wf_path(str(p), f"endpoint_exceptions.delete_paths for {zname}")
+            for p in (item.get("delete_paths") or [])
+        ]
+        if delete_paths:
+            if len(delete_paths) == 1:
+                dp_expr = f'http.request.uri.path eq "{delete_paths[0]}"'
+            else:
+                dp_expr = "http.request.uri.path in {" + " ".join(f'"{p}"' for p in delete_paths) + "}"
+            method_parts.append(f'(http.request.method eq "DELETE" and {dp_expr})')
+
         patch_prefixes = [
             _validate_wf_path(str(p), f"endpoint_exceptions.patch_prefixes for {zname}")
             for p in (item.get("patch_prefixes") or [])
@@ -515,6 +537,28 @@ def _build_endpoint_r1_clauses(zname: str, endpoint_exceptions: list[dict] | Non
             continue
         inner = method_parts[0] if len(method_parts) == 1 else f"({' or '.join(method_parts)})"
         clauses.append(f'(http.host eq "{host}" and {inner})')
+    return clauses
+
+
+def _build_endpoint_r1_path_lock_clauses(zname: str, endpoint_exceptions: list[dict] | None) -> list[str]:
+    """Emit Rule 1 block clauses for hosts restricted strictly to an allowlist of exact paths."""
+    clauses: list[str] = []
+    for item in endpoint_exceptions or []:
+        rules = item.get("rules")
+        if rules is not None and 1 not in rules:
+            continue
+        allowed = [
+            _validate_wf_path(str(p), f"endpoint_exceptions.allowed_paths_only for {zname}")
+            for p in (item.get("allowed_paths_only") or [])
+        ]
+        if not allowed:
+            continue
+        host = _validate_wf_host(str(item["host"]), zname)
+        if len(allowed) == 1:
+            path_expr = f'http.request.uri.path ne "{allowed[0]}"'
+        else:
+            path_expr = "not http.request.uri.path in {" + " ".join(f'"{p}"' for p in allowed) + "}"
+        clauses.append(f'(http.host eq "{host}" and {path_expr})')
     return clauses
 
 
@@ -673,11 +717,15 @@ def build_waf_rules_bundle(
             'or starts_with(lower(http.user_agent), "https://")'
         )
         cleaned = [p.strip().lower() for p in (extra_prefixes or []) if p and p.strip()]
+        tail_clauses: list[str] = []
         if cleaned:
             for p in cleaned:
                 _validate_wf_path(p, f"WAF extra prefix for {zname}")
-            extras = " ".join(f'or starts_with(lower(http.request.uri.path), "{p}")' for p in cleaned)
-            return f"{r1} {extras})"
+            tail_clauses.extend(f'or starts_with(lower(http.request.uri.path), "{p}")' for p in cleaned)
+        for lock_clause in _build_endpoint_r1_path_lock_clauses(zname, endpoint_exceptions):
+            tail_clauses.append(f"or {lock_clause}")
+        if tail_clauses:
+            return f"{r1} {' '.join(tail_clauses)})"
         return f"{r1})"
 
     def build_exempt_clause(zname: str, extra_exempt_paths: list[str] | None = None) -> str:
