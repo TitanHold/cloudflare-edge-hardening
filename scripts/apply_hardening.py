@@ -244,16 +244,20 @@ def _build_config_rules(rum_cfg: dict[str, Any]) -> list[dict[str, Any]]:
         ep_hosts: list[str] = []
         for item in bic_endpoints:
             host = _validate_wirefilter_host(str(item["host"]))
+            all_paths = bool(item.get("all_paths"))
             paths = [_validate_wirefilter_path(str(p), "bic_exempt_endpoints.paths") for p in (item.get("paths") or [])]
-            if not paths:
-                raise ValueError(f"bic_exempt_endpoints entry for {host} must specify at least one path")
+            if not all_paths and not paths:
+                raise ValueError(f"bic_exempt_endpoints entry for {host} must specify at least one path or all_paths=true")
             ep_hosts.append(host)
-            if len(paths) == 1:
-                path_expr = f'http.request.uri.path eq "{paths[0]}"'
+            if all_paths:
+                ep_clauses.append(f'http.host eq "{host}"')
             else:
-                paths_expr = " ".join(f'"{p}"' for p in paths)
-                path_expr = f"http.request.uri.path in {{{paths_expr}}}"
-            ep_clauses.append(f'(http.host eq "{host}" and {path_expr})')
+                if len(paths) == 1:
+                    path_expr = f'http.request.uri.path eq "{paths[0]}"'
+                else:
+                    paths_expr = " ".join(f'"{p}"' for p in paths)
+                    path_expr = f"http.request.uri.path in {{{paths_expr}}}"
+                ep_clauses.append(f'(http.host eq "{host}" and {path_expr})')
         bic_expr = ep_clauses[0] if len(ep_clauses) == 1 else f"({' or '.join(ep_clauses)})"
         rules.append(
             {
