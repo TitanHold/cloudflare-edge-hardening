@@ -1,12 +1,12 @@
 {
   "service": "eyeeh",
   "compact_method_exempt_hosts": [],
-  "skip_hosts": ["eyeeh-data.titanhold.ca"],
-  "enforce_rule2_hosts": ["eyeeh-data.titanhold.ca"],
+  "skip_hosts": ["data.eyeeh.ca"],
+  "enforce_rule2_hosts": ["data.eyeeh.ca"],
   "exempt_paths": [],
   "endpoint_exceptions": [
     {
-      "host": "eyeeh-data.titanhold.ca",
+      "host": "data.eyeeh.ca",
       "allowed_paths_only": [
         "/v1/status.json",
         "/v1/history-24h.json",
@@ -56,8 +56,8 @@
   "cache_rules": [
     {
       "ref": "ceh_cache_eyeeh_data",
-      "description": "Cache eyeeh-data.titanhold.ca respecting origin RFC 9111 Cache-Control",
-      "expression": "(http.host eq \"eyeeh-data.titanhold.ca\")",
+      "description": "Cache data.eyeeh.ca respecting origin RFC 9111 Cache-Control",
+      "expression": "(http.host eq \"data.eyeeh.ca\")",
       "action": "set_cache_settings",
       "enabled": true,
       "action_parameters": {
@@ -77,8 +77,8 @@
   "request_transform_rules": [
     {
       "ref": "ceh_rw_eyeeh_strip_qs",
-      "description": "Strip query strings on eyeeh-data.titanhold.ca to prevent R2 cache busting",
-      "expression": "(http.host eq \"eyeeh-data.titanhold.ca\" and http.request.uri.query ne \"\")",
+      "description": "Strip query strings on data.eyeeh.ca to prevent R2 cache busting",
+      "expression": "(http.host eq \"data.eyeeh.ca\" and http.request.uri.query ne \"\")",
       "action": "rewrite",
       "enabled": true,
       "action_parameters": {
@@ -91,8 +91,8 @@
   "response_headers_rules": [
     {
       "ref": "ceh_hdr_2",
-      "description": "Set cross-origin and sandbox security response headers on eyeeh-data.titanhold.ca",
-      "expression": "(http.host eq \"eyeeh-data.titanhold.ca\")",
+      "description": "Set cross-origin and sandbox security response headers on data.eyeeh.ca",
+      "expression": "(http.host eq \"data.eyeeh.ca\")",
       "action": "rewrite",
       "enabled": true,
       "action_parameters": {
