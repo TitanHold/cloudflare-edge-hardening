@@ -109,6 +109,108 @@ class TestAnalyzeTraffic(unittest.TestCase):
         self.assertEqual(res["utility_host_misuse"][0]["host"], "mta-sts.paolucci.ca")
         self.assertTrue(any(b["hour"] == "2026-12-17T10Z" for b in res["hourly_bursts"]))
 
+    def test_analyze_zone_firewall_skips_blocked_utility_and_internal_discovery(self) -> None:
+        events = [
+            {
+                "datetime": "2026-12-19T01:00:00Z",
+                "action": "block",
+                "source": "firewallCustom",
+                "ruleId": "r1",
+                "clientAsn": 14618,
+                "clientASNDescription": "Amazon.com, Inc.",
+                "clientCountryName": "US",
+                "clientRequestHTTPHost": "mta-sts.paolucci.ca",
+                "clientRequestHTTPMethodName": "GET",
+                "clientRequestPath": "/",
+                "userAgent": "",
+            },
+            {
+                "datetime": "2026-12-19T01:01:00Z",
+                "action": "block",
+                "source": "firewallCustom",
+                "ruleId": "r1",
+                "clientAsn": 14618,
+                "clientASNDescription": "Amazon.com, Inc.",
+                "clientCountryName": "US",
+                "clientRequestHTTPHost": "mta-sts.titanhold.ca",
+                "clientRequestHTTPMethodName": "GET",
+                "clientRequestPath": "/robots.txt",
+                "userAgent": "",
+            },
+            {
+                "datetime": "2026-12-19T01:02:00Z",
+                "action": "block",
+                "source": "firewallCustom",
+                "ruleId": "r5",
+                "clientAsn": 14061,
+                "clientASNDescription": "DigitalOcean",
+                "clientCountryName": "US",
+                "clientRequestHTTPHost": "mcp-eng.titanhold.ca",
+                "clientRequestHTTPMethodName": "GET",
+                "clientRequestPath": "/robots.txt",
+                "userAgent": "",
+            },
+            {
+                "datetime": "2026-12-19T01:03:00Z",
+                "action": "block",
+                "source": "firewallCustom",
+                "ruleId": "r5",
+                "clientAsn": 14061,
+                "clientASNDescription": "DigitalOcean",
+                "clientCountryName": "US",
+                "clientRequestHTTPHost": "mcp-gemini.titanhold.ca",
+                "clientRequestHTTPMethodName": "GET",
+                "clientRequestPath": "/robots.txt",
+                "userAgent": "",
+            },
+            {
+                "datetime": "2026-12-19T01:04:00Z",
+                "action": "block",
+                "source": "firewallCustom",
+                "ruleId": "r5",
+                "clientAsn": 14061,
+                "clientASNDescription": "DigitalOcean",
+                "clientCountryName": "US",
+                "clientRequestHTTPHost": "agy-ssh.titanhold.ca",
+                "clientRequestHTTPMethodName": "GET",
+                "clientRequestPath": "/robots.txt",
+                "userAgent": "",
+            },
+            {
+                "datetime": "2026-12-19T01:05:00Z",
+                "action": "managed_challenge",
+                "source": "firewallCustom",
+                "ruleId": "r3",
+                "clientAsn": 14618,
+                "clientASNDescription": "Amazon.com, Inc.",
+                "clientCountryName": "US",
+                "clientRequestHTTPHost": "mta-sts.guap.ca",
+                "clientRequestHTTPMethodName": "GET",
+                "clientRequestPath": "/favicon.ico",
+                "userAgent": "",
+            },
+            {
+                "datetime": "2026-12-19T01:06:00Z",
+                "action": "block",
+                "source": "firewallCustom",
+                "ruleId": "r2",
+                "clientAsn": 14061,
+                "clientASNDescription": "DigitalOcean",
+                "clientCountryName": "DE",
+                "clientRequestHTTPHost": "paolucci.ca",
+                "clientRequestHTTPMethodName": "GET",
+                "clientRequestPath": "/robots.txt",
+                "userAgent": "",
+            },
+        ]
+        res = at.analyze_zone_firewall("titanhold.ca", events, known_asns={14618}, truncated=False)
+        self.assertEqual(res["utility_host_misuse"], [
+            {"action": "managed_challenge", "host": "mta-sts.guap.ca", "path": "/favicon.ico", "events": 1}
+        ])
+        self.assertEqual(res["discovery_false_positives"], [
+            {"action": "block", "host": "paolucci.ca", "path": "/robots.txt", "events": 1}
+        ])
+
     def test_analyze_zone_http_slipthrough_and_recommendations(self) -> None:
         http_groups = [
             {
@@ -234,6 +336,8 @@ class TestAnalyzeTraffic(unittest.TestCase):
         self.assertIn('lower(http.request.uri.path) contains "/wp-json"', r1)
         self.assertIn('lower(http.request.uri.path) contains "/wp-admin"', r1)
         self.assertIn('lower(http.request.uri.path) contains "/.ds_store"', r1)
+        self.assertIn('lower(http.request.uri.path) contains "/.env."', r1)
+        self.assertIn('lower(http.request.uri.path) contains "wlwmanifest.xml"', r1)
         self.assertIn('lower(http.user_agent) contains "l9scan"', r1)
         self.assertIn('starts_with(lower(http.user_agent), "http://")', r1)
         self.assertIn('starts_with(lower(http.user_agent), "https://")', r1)

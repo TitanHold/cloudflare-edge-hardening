@@ -390,12 +390,17 @@ def analyze_zone_firewall(
         if exp_cls and action != "block" and action != "drop":
             rule1_escalation_gaps[(exp_cls, action, path[:80])] += 1
 
-        # 3. Discovery endpoint getting blocked or challenged
-        if path.lower() in DISCOVERY_PATHS and (action == "block" or "challenge" in action):
+        # 3. Discovery endpoint getting blocked or challenged on public hosts
+        # Skip utility/internal subdomains (mta-sts.*, mcp-*, agy-ssh.*) where non-API paths are intentionally blocked.
+        if (
+            path.lower() in DISCOVERY_PATHS
+            and (action == "block" or "challenge" in action)
+            and not host.startswith(("mta-sts.", "mcp-", "agy-ssh."))
+        ):
             discovery_false_positives[(action, host, path.lower())] += 1
 
-        # 4. Utility host (`mta-sts.*`) receiving non-policy traffic
-        if is_utility_host_misuse(host, path):
+        # 4. Utility host (`mta-sts.*`) receiving non-policy traffic that was NOT already blocked
+        if is_utility_host_misuse(host, path) and action not in ("block", "drop"):
             utility_host_events[(action, host, path[:60])] += 1
 
     # Detect hourly traffic bursts (>3x median and >=20 events)
