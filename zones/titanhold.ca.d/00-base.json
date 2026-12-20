@@ -1,7 +1,7 @@
 {
   "service": "base",
   "compact_method_exempt_hosts": [],
-  "skip_hosts": ["agy-ssh.titanhold.ca"],
+  "skip_hosts": [],
   "exempt_paths": ["/.well-known/mta-sts.txt"],
   "extra_blocked_prefixes": ["/scripts/"],
   "bic_exempt_endpoints": [],

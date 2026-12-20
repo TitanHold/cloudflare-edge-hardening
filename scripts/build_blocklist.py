@@ -702,7 +702,7 @@ def build_waf_rules_bundle(
             f'and not (http.request.method eq "POST" and {post_expr}){method_guard}{ep_r1_suffix}) '
             'or (starts_with(http.host, "mta-sts.") and http.request.uri.path ne "/.well-known/mta-sts.txt") '
             'or lower(http.request.uri.path) in {"/agents.md" "/readme.md" "/.gitignore" "/.gitattributes" "/_headers" "/_redirects" "/.env" "/.ds_store" "/wp-login.php" "/xmlrpc.php"} '
-            'or starts_with(lower(http.request.uri.path), "/.git/") '
+            'or lower(http.request.uri.path) contains "/.git/" '
             'or starts_with(lower(http.request.uri.path), "/.github/") '
             'or starts_with(lower(http.request.uri.path), "/.wrangler/") '
             'or lower(http.request.uri.path) contains "/.ds_store" '

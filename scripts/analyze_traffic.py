@@ -386,15 +386,18 @@ def analyze_zone_firewall(
             challenge_bypass_or_solve[(action, host, asn, asn_desc)] += 1
 
         # 2. Exploit/scanner path that only got challenged instead of Rule 1 hard-blocked
+        # Ignore Cloudflare Free Bot Fight Mode (`botFight`), which runs independently of custom rules.
         exp_cls = classify_exploit_path(path)
-        if exp_cls and action != "block" and action != "drop":
+        if exp_cls and action != "block" and action != "drop" and source != "botFight":
             rule1_escalation_gaps[(exp_cls, action, path[:80])] += 1
 
         # 3. Discovery endpoint getting blocked or challenged on public hosts
-        # Skip utility/internal subdomains (mta-sts.*, mcp-*, agy-ssh.*) where non-API paths are intentionally blocked.
+        # Skip utility/internal subdomains (mta-sts.*, mcp-*, agy-ssh.*) where non-API paths are intentionally blocked,
+        # and ignore Cloudflare Free Bot Fight Mode (`botFight`), which does not honor custom-rule `exempt_paths`.
         if (
             path.lower() in DISCOVERY_PATHS
             and (action == "block" or "challenge" in action)
+            and source != "botFight"
             and not host.startswith(("mta-sts.", "mcp-", "agy-ssh."))
         ):
             discovery_false_positives[(action, host, path.lower())] += 1
