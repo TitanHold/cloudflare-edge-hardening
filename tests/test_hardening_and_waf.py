@@ -556,31 +556,27 @@ class TestApplyHardening(unittest.TestCase):
 
         r1 = waf_rules[0]["expression"]
         self.assertLess(len(r1), cze.CEH_WAF_1_MAX_CHARS, f"ceh_waf_1 too long: {len(r1)}")
-        # eyeeh-data.titanhold.ca must NOT be method-exempt (E4/E8: GET/HEAD-only + 40-path lock)
         self.assertIn(
             'not http.host in {"intake.titanhold.ca" "mcp-eng.titanhold.ca" "mcp-gemini.titanhold.ca" "ops.titanhold.ca"}',
             r1,
         )
-        self.assertNotIn('"eyeeh-data.titanhold.ca" "intake.titanhold.ca"', r1)
-        self.assertIn('(http.host eq "eyeeh-data.titanhold.ca" and not http.request.uri.path in {', r1)
-        self.assertIn('"/v1/breaches.json"', r1)
-        self.assertIn('"/badges/microsoft-365.svg"', r1)
-        self.assertIn('"/badges/cra.svg"', r1)
+        # EyeEh has moved to dedicated zone eyeeh.ca (data.eyeeh.ca)
+        self.assertNotIn("eyeeh-data.titanhold.ca", r1)
         self.assertIn('(http.host eq "mcp-gemini.titanhold.ca" and not http.request.uri.path in {', r1)
         for must_block in ('lower(http.request.uri.path) contains "/.git/"', '"/.env."', '"wlwmanifest.xml"', '"sqlmap"', '"/scripts/"'):
             self.assertIn(must_block, r1)
 
-        # Rules 2-4 must preserve extracted ASNs and active skip_hosts (excluding decommissioned agy-ssh),
-        # while enforcing Rule 2 (Tor + IP threat list) on public eyeeh-data and intake endpoints.
+        # Rules 2-4 must preserve extracted ASNs and active skip_hosts (excluding decommissioned agy-ssh and retired eyeeh-data),
+        # while enforcing Rule 2 (Tor + IP threat list) on public intake endpoint.
         self.assertEqual(cze.extract_live_asns({"rules": waf_rules}), synthetic_asns)
         for idx in (1, 2, 3):
             self.assertNotIn('"agy-ssh.titanhold.ca"', waf_rules[idx]["expression"])
+            self.assertNotIn('"eyeeh-data.titanhold.ca"', waf_rules[idx]["expression"])
             for host in ("mcp-eng.titanhold.ca", "mcp-gemini.titanhold.ca", "ops.titanhold.ca"):
                 self.assertIn(f'"{host}"', waf_rules[idx]["expression"])
-        for public_host in ("eyeeh-data.titanhold.ca", "intake.titanhold.ca"):
-            self.assertNotIn(f'"{public_host}"', waf_rules[1]["expression"])
-            self.assertIn(f'"{public_host}"', waf_rules[2]["expression"])
-            self.assertIn(f'"{public_host}"', waf_rules[3]["expression"])
+        self.assertNotIn('"intake.titanhold.ca"', waf_rules[1]["expression"])
+        self.assertIn('"intake.titanhold.ca"', waf_rules[2]["expression"])
+        self.assertIn('"intake.titanhold.ca"', waf_rules[3]["expression"])
 
         # http_config_settings: ceh_cfg_1 before ceh_cfg_2, starts_with prefixes, zero literal '*'
         cfg_rules = compiled["http_config_settings"]
@@ -594,18 +590,49 @@ class TestApplyHardening(unittest.TestCase):
         self.assertIn('"/v1/challenge"', cfg2_expr)
         self.assertIn('"/.well-known/oauth-authorization-server"', cfg2_expr)
 
-        # http_request_cache_settings: respect_origin TTLs + query_string exclude all cache_key
-        eyeeh_cache = compiled["http_request_cache_settings"][0]["action_parameters"]
+        # EyeEh cache/transform/hdr_2 removed from titanhold.ca
+        self.assertEqual(compiled["http_request_cache_settings"], [])
+        self.assertEqual(compiled["http_request_transform"], [])
+        hdr_rules = compiled["http_response_headers_transform"]
+        self.assertEqual([r["ref"] for r in hdr_rules], ["ceh_hdr_1"])
+        self.assertEqual(hdr_rules[0]["expression"], "true")
+
+        # Dedicated eyeeh.ca zone: 4-rule WAF (no ceh_waf_5), data.eyeeh.ca E4/E8 locks, ceh_cfg_1 only, ceh_hdr_1..2
+        eyeeh_backup = {
+            "result": {
+                "rules": [
+                    {
+                        "id": "er3",
+                        "ref": "ceh_waf_3",
+                        "description": "Challenge hosting/VPN ASNs",
+                        "action": "managed_challenge",
+                        "enabled": True,
+                        "expression": f"(ip.src.asnum in {{{' '.join(str(a) for a in synthetic_asns)}}} and not cf.client.bot)",
+                    }
+                ]
+            }
+        }
+        eyeeh_compiled = cze.compile_zone_entrypoints("eyeeh.ca", ROOT_DIR / "zones" / "eyeeh.ca.d", eyeeh_backup)
+        ewaf = eyeeh_compiled["http_request_firewall_custom"]
+        self.assertEqual(len(ewaf), 4)
+        er1 = ewaf[0]["expression"]
+        self.assertLess(len(er1), cze.CEH_WAF_1_MAX_CHARS)
+        self.assertIn('(http.host eq "data.eyeeh.ca" and not http.request.uri.path in {', er1)
+        self.assertIn('"/v1/breaches.json"', er1)
+        self.assertIn('"/badges/microsoft-365.svg"', er1)
+        self.assertIn('"/badges/cra.svg"', er1)
+        self.assertNotIn('"data.eyeeh.ca"', ewaf[1]["expression"])
+        self.assertIn('"data.eyeeh.ca"', ewaf[2]["expression"])
+        self.assertIn('"data.eyeeh.ca"', ewaf[3]["expression"])
+        self.assertEqual([r["ref"] for r in eyeeh_compiled["http_config_settings"]], ["ceh_cfg_1"])
+        eyeeh_cache = eyeeh_compiled["http_request_cache_settings"][0]["action_parameters"]
         self.assertTrue(eyeeh_cache["cache"])
         self.assertTrue(eyeeh_cache["cache_key"]["custom_key"]["query_string"]["exclude"]["all"])
         self.assertEqual(eyeeh_cache["edge_ttl"]["mode"], "respect_origin")
         self.assertEqual(eyeeh_cache["browser_ttl"]["mode"], "respect_origin")
-
-        # http_response_headers_transform: ceh_hdr_1 strictly before ceh_hdr_2
-        hdr_rules = compiled["http_response_headers_transform"]
-        self.assertEqual([r["ref"] for r in hdr_rules], ["ceh_hdr_1", "ceh_hdr_2"])
-        self.assertEqual(hdr_rules[0]["expression"], "true")
-        self.assertEqual(hdr_rules[1]["expression"], '(http.host eq "eyeeh-data.titanhold.ca")')
+        ehdr_rules = eyeeh_compiled["http_response_headers_transform"]
+        self.assertEqual([r["ref"] for r in ehdr_rules], ["ceh_hdr_1", "ceh_hdr_2"])
+        self.assertEqual(ehdr_rules[1]["expression"], '(http.host eq "data.eyeeh.ca")')
 
         cmds_11 = cze.format_cf_commands("titanhold.ca", Path("output"), "1.1")
         cmds_12 = cze.format_cf_commands("titanhold.ca", Path("output"), "1.2")
@@ -624,31 +651,34 @@ class TestApplyHardening(unittest.TestCase):
         self.assertIn("path_prefixes", str(ctx.exception))
 
         # 2. Compiler refuses toy ASN counts below min_asns
-        frags_dir = ROOT_DIR / "zones" / "titanhold.ca.d"
+        frags_dir = ROOT_DIR / "zones" / "eyeeh.ca.d"
         tiny_backup = {
             "rules": [
                 {"ref": "ceh_waf_3", "expression": "(ip.src.asnum in {14061 16276 24940})", "action": "managed_challenge", "description": "r3", "enabled": True},
-                {"ref": "ceh_waf_5", "expression": '(http.host eq "agy-ssh.titanhold.ca" and not ip.src.asnum in {812})', "action": "block", "description": "r5", "enabled": True},
             ]
         }
         with self.assertRaises(ValueError) as ctx2:
-            cze.compile_zone_entrypoints("titanhold.ca", frags_dir, tiny_backup)
+            cze.compile_zone_entrypoints("eyeeh.ca", frags_dir, tiny_backup)
         self.assertIn("min_asns", str(ctx2.exception))
 
-        # 3. verify_live_ref_superset refuses dropping any live ceh_* rule ref
+        # 3. verify_live_ref_superset refuses dropping any live ceh_* rule ref (unless explicitly allowed)
         with self.assertRaises(ValueError) as ctx3:
             cze.verify_live_ref_superset(
                 {"http_response_headers_transform": [{"ref": "ceh_hdr_2"}]},
                 {"http_response_headers_transform": {"rules": [{"ref": "ceh_hdr_1"}, {"ref": "ceh_hdr_2"}]}},
             )
         self.assertIn("ceh_hdr_1", str(ctx3.exception))
+        cze.verify_live_ref_superset(
+            {"http_response_headers_transform": [{"ref": "ceh_hdr_1"}]},
+            {"http_response_headers_transform": {"rules": [{"ref": "ceh_hdr_1"}, {"ref": "ceh_hdr_2"}]}},
+            allow_drop_refs={"ceh_hdr_2"},
+        )
 
-        # 4. Reject eyeeh-data method exemption or missing query_string.exclude.all
+        # 4. Reject data.eyeeh.ca method exemption or missing query_string.exclude.all
         synthetic_asns = list(range(10001, 10121))
         ok_backup = {
             "rules": [
                 {"ref": "ceh_waf_3", "expression": f"(ip.src.asnum in {{{' '.join(str(a) for a in synthetic_asns)}}})", "action": "managed_challenge", "description": "r3", "enabled": True},
-                {"ref": "ceh_waf_5", "expression": '(http.host eq "agy-ssh.titanhold.ca" and not ip.src.asnum in {812})', "action": "block", "description": "r5", "enabled": True},
             ]
         }
         with tempfile.TemporaryDirectory() as td:
@@ -656,16 +686,16 @@ class TestApplyHardening(unittest.TestCase):
             for p in frags_dir.glob("*.json"):
                 (bad_dir / p.name).write_text(p.read_text(encoding="utf-8"), encoding="utf-8")
             bad_eyeeh = json.loads((bad_dir / "eyeeh.json").read_text(encoding="utf-8"))
-            bad_eyeeh["compact_method_exempt_hosts"] = ["eyeeh-data.titanhold.ca"]
+            bad_eyeeh["compact_method_exempt_hosts"] = ["data.eyeeh.ca"]
             (bad_dir / "eyeeh.json").write_text(json.dumps(bad_eyeeh), encoding="utf-8")
-            with self.assertRaisesRegex(ValueError, "eyeeh-data.titanhold.ca must NOT be in compact_method_exempt_hosts"):
-                cze.compile_zone_entrypoints("titanhold.ca", bad_dir, ok_backup)
+            with self.assertRaisesRegex(ValueError, "data.eyeeh.ca must NOT be in compact_method_exempt_hosts"):
+                cze.compile_zone_entrypoints("eyeeh.ca", bad_dir, ok_backup)
 
             bad_eyeeh["compact_method_exempt_hosts"] = []
             bad_eyeeh["cache_rules"][0]["action_parameters"].pop("cache_key", None)
             (bad_dir / "eyeeh.json").write_text(json.dumps(bad_eyeeh), encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "query_string.exclude.all = true"):
-                cze.compile_zone_entrypoints("titanhold.ca", bad_dir, ok_backup)
+                cze.compile_zone_entrypoints("eyeeh.ca", bad_dir, ok_backup)
 
 
 if __name__ == "__main__":

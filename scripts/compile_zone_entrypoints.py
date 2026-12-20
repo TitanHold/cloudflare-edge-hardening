@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Offline declarative compiler for titanhold.ca Free-tier Cloudflare phase entrypoints.
 
-Merges zones/<zone>.d/*.json with a live WAF backup (to preserve ceh_waf_5 byte-for-byte
-and extract the live ceh_waf_3 ASN blocklist unless --waf-bundle is supplied), compresses
-ceh_waf_1 API-host method exemptions into a single `http.host in {...}` set alongside
-explicit path-lock endpoint_exceptions, asserts Free-tier length, header ordering, BIC
-prefix, EyeEh E4/E8 GET/HEAD + respect_origin + query_string cache key, and live-ref
-superset invariants, and prints cf 1.1 or 1.2 apply commands.
+Merges zones/<zone>.d/*.json with a live WAF backup (preserving ceh_waf_5 byte-for-byte
+on zones that carry it and extracting the live ceh_waf_3 ASN blocklist unless --waf-bundle
+is supplied), compresses ceh_waf_1 API-host method exemptions into a single
+`http.host in {...}` set alongside explicit path-lock endpoint_exceptions, asserts Free-tier
+length, header ordering, BIC prefix, EyeEh E4/E8 GET/HEAD + respect_origin + query_string
+cache key, and live-ref superset invariants, and prints cf 1.1 or 1.2 apply commands.
 
 No network calls or Cloudflare tokens are ever used here.
 """
@@ -115,8 +115,10 @@ def load_asns_from_bundle(bundle_path: Path) -> list[int]:
 def verify_live_ref_superset(
     compiled: dict[str, list[dict]],
     live_phase_backups: dict[str, dict],
+    allow_drop_refs: set[str] | None = None,
 ) -> None:
     """Fail closed if any live ceh_* rule ref would be dropped by compiled phases."""
+    allowed = allow_drop_refs or set()
     for phase, backup_payload in live_phase_backups.items():
         if phase not in compiled:
             continue
@@ -131,7 +133,7 @@ def verify_live_ref_superset(
             for r in (compiled.get(phase) or [])
             if str(r.get("ref") or "").startswith("ceh_")
         }
-        missing = sorted(live_ceh_refs - desired_ceh_refs)
+        missing = sorted((live_ceh_refs - desired_ceh_refs) - allowed)
         if missing:
             raise ValueError(
                 f"phase {phase} would drop live ceh_* rule ref(s): {', '.join(missing)}"
@@ -167,9 +169,15 @@ def compile_zone_entrypoints(
     min_asns: int = DEFAULT_MIN_ASNS,
     list_name: str = "us_ca_untrustworthy",
     live_phase_backups: dict[str, dict] | None = None,
+    allow_drop_refs: set[str] | None = None,
 ) -> dict[str, list[dict]]:
     frag = load_zone_fragments(fragments_dir)
-    waf5 = extract_live_rule_by_ref(live_waf_backup, "ceh_waf_5")
+    extra_rules: list[dict] = []
+    try:
+        waf5 = extract_live_rule_by_ref(live_waf_backup, "ceh_waf_5")
+        extra_rules.append(waf5)
+    except ValueError:
+        waf5 = None
     skip_hosts = list(dict.fromkeys([*(base_skip_hosts or []), *frag["skip_hosts"]]))
     enforce_rule2_hosts = list(dict.fromkeys(frag["enforce_rule2_hosts"]))
     exempt_paths = list(dict.fromkeys(frag["exempt_paths"]))
@@ -180,10 +188,11 @@ def compile_zone_entrypoints(
     )
 
     compact_method_hosts = sorted(frag["compact_method_exempt_hosts"])
-    if "eyeeh-data.titanhold.ca" in compact_method_hosts:
-        raise ValueError(
-            "eyeeh-data.titanhold.ca must NOT be in compact_method_exempt_hosts (EyeEh E4/E8 requires GET/HEAD-only)"
-        )
+    for eyeeh_data_host in ("data.eyeeh.ca", "eyeeh-data.titanhold.ca"):
+        if eyeeh_data_host in compact_method_hosts:
+            raise ValueError(
+                f"{eyeeh_data_host} must NOT be in compact_method_exempt_hosts (EyeEh E4/E8 requires GET/HEAD-only)"
+            )
 
     if asns is not None:
         asn_list = sorted({int(a) for a in asns})
@@ -205,7 +214,7 @@ def compile_zone_entrypoints(
             "exempt_paths": exempt_paths,
             "endpoint_exceptions": frag["endpoint_exceptions"],
             "compact_method_exempt_hosts": compact_method_hosts,
-            "extra_rules": [waf5],
+            "extra_rules": extra_rules,
         },
         "rum_config_rule": {
             "disable_rum_all": True,
@@ -224,10 +233,12 @@ def compile_zone_entrypoints(
     waf_rules = sc.tag_managed_rules(bundle["zones"][zone_name], "waf")
 
     # Fail-closed WAF invariants
-    if len(waf_rules) != 5:
-        raise ValueError(f"expected exactly 5 WAF rules for {zone_name}, got {len(waf_rules)}")
-    if waf_rules[4].get("ref") != "ceh_waf_5" or waf_rules[4]["expression"] != waf5["expression"]:
-        raise ValueError("ceh_waf_5 byte-equality assertion failed")
+    expected_waf_count = 5 if waf5 is not None else 4
+    if len(waf_rules) != expected_waf_count:
+        raise ValueError(f"expected exactly {expected_waf_count} WAF rules for {zone_name}, got {len(waf_rules)}")
+    if waf5 is not None:
+        if waf_rules[4].get("ref") != "ceh_waf_5" or waf_rules[4]["expression"] != waf5["expression"]:
+            raise ValueError("ceh_waf_5 byte-equality assertion failed")
     for r in waf_rules:
         if len(r["expression"]) >= CF_EXPR_MAX_CHARS:
             raise ValueError(f"rule {r.get('ref')} exceeds {CF_EXPR_MAX_CHARS} chars ({len(r['expression'])})")
@@ -237,12 +248,16 @@ def compile_zone_entrypoints(
         )
 
     cfg_rules = dict(ah._desired_zone_phase_rules(z_cfg))["http_config_settings"]
-    if [r.get("ref") for r in cfg_rules[:2]] != ["ceh_cfg_1", "ceh_cfg_2"]:
-        raise ValueError("http_config_settings must order ceh_cfg_1 strictly before ceh_cfg_2")
+    if frag["bic_exempt_endpoints"]:
+        if [r.get("ref") for r in cfg_rules[:2]] != ["ceh_cfg_1", "ceh_cfg_2"]:
+            raise ValueError("http_config_settings must order ceh_cfg_1 strictly before ceh_cfg_2")
+        if "*" in str(cfg_rules[1].get("expression") or ""):
+            raise ValueError("ceh_cfg_2 expression must not contain literal '*' wildcards")
+    else:
+        if not cfg_rules or cfg_rules[0].get("ref") != "ceh_cfg_1":
+            raise ValueError("http_config_settings must begin with ceh_cfg_1")
     if cfg_rules[0].get("action_parameters", {}).get("disable_rum") is not True:
         raise ValueError("ceh_cfg_1 must enforce disable_rum: true")
-    if "*" in str(cfg_rules[1].get("expression") or ""):
-        raise ValueError("ceh_cfg_2 expression must not contain literal '*' wildcards")
 
     hdr_rules = frag["response_headers_rules"]
     if hdr_rules and hdr_rules[0].get("ref") != "ceh_hdr_1":
@@ -274,7 +289,7 @@ def compile_zone_entrypoints(
 
     backups_to_check = dict(live_phase_backups or {})
     backups_to_check.setdefault("http_request_firewall_custom", live_waf_backup)
-    verify_live_ref_superset(compiled, backups_to_check)
+    verify_live_ref_superset(compiled, backups_to_check, allow_drop_refs=allow_drop_refs)
 
     return compiled
 
@@ -300,6 +315,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--live-backups-dir", type=Path, default=None, help="Optional directory containing per-phase live backups for ref-superset checks")
     ap.add_argument("--waf-bundle", type=Path, default=None, help="Optional waf_rules_bundle.json supplying rule3_asns instead of extracting from --live-backup")
     ap.add_argument("--min-asns", type=int, default=DEFAULT_MIN_ASNS, help=f"Minimum ASN count guard (default: {DEFAULT_MIN_ASNS})")
+    ap.add_argument("--allow-drop-refs", action="append", default=[], help="Explicitly allow dropping a retired ceh_* rule ref during migration")
     ap.add_argument("--out-dir", type=Path, default=SCRIPTS_DIR.parent / "output")
     ap.add_argument("--cf-cli-version", choices=["1.1", "1.2"], default="1.1")
     args = ap.parse_args(argv)
@@ -315,6 +331,7 @@ def main(argv: list[str] | None = None) -> int:
         asns=asns,
         min_asns=args.min_asns,
         live_phase_backups=phase_backups,
+        allow_drop_refs=set(args.allow_drop_refs),
     )
     args.out_dir.mkdir(parents=True, exist_ok=True)
     for phase, rules in compiled.items():
