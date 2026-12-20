@@ -522,10 +522,20 @@ class TestApplyHardening(unittest.TestCase):
     def test_compact_method_exempt_hosts_and_declarative_zone_compiler(self) -> None:
         import compile_zone_entrypoints as cze
 
+        synthetic_asns = list(range(10001, 10121))
+        synthetic_w3_expr = f"(ip.src.asnum in {{{' '.join(str(a) for a in synthetic_asns)}}} and not cf.client.bot)"
         synthetic_w5_expr = '(http.host eq "agy-ssh.titanhold.ca" and not ip.src.asnum in {812 13335 15169})'
         backup = {
             "result": {
                 "rules": [
+                    {
+                        "id": "r3",
+                        "ref": "ceh_waf_3",
+                        "description": "Challenge High-Abuse Hosting ASNs",
+                        "action": "managed_challenge",
+                        "enabled": True,
+                        "expression": synthetic_w3_expr,
+                    },
                     {
                         "id": "r5",
                         "ref": "ceh_waf_5",
@@ -533,7 +543,7 @@ class TestApplyHardening(unittest.TestCase):
                         "action": "block",
                         "enabled": True,
                         "expression": synthetic_w5_expr,
-                    }
+                    },
                 ]
             }
         }
@@ -546,22 +556,85 @@ class TestApplyHardening(unittest.TestCase):
 
         r1 = waf_rules[0]["expression"]
         self.assertLess(len(r1), cze.CEH_WAF_1_MAX_CHARS, f"ceh_waf_1 too long: {len(r1)}")
-        self.assertIn('not http.host in {"eyeeh-data.titanhold.ca" "intake.titanhold.ca" "mcp-eng.titanhold.ca" "mcp-gemini.titanhold.ca" "ops.titanhold.ca"}', r1)
+        # Worker/API hosts are method-exempt; public R2 eyeeh-data.titanhold.ca must NOT be exempt
+        self.assertIn(
+            'not http.host in {"intake.titanhold.ca" "mcp-eng.titanhold.ca" "mcp-gemini.titanhold.ca" "ops.titanhold.ca"}',
+            r1,
+        )
+        self.assertNotIn('"eyeeh-data.titanhold.ca"', r1)
         for must_block in ('"/.git/"', '"/.env."', '"wlwmanifest.xml"', '"sqlmap"', '"/scripts/"'):
             self.assertIn(must_block, r1)
 
+        # Rules 2-4 must preserve extracted ASNs and skip_hosts (including ops & eyeeh-data)
+        extracted_r3_asns = cze.extract_live_asns({"rules": waf_rules})
+        self.assertEqual(extracted_r3_asns, synthetic_asns)
+        for idx in (1, 2, 3):
+            for host in (
+                "agy-ssh.titanhold.ca",
+                "eyeeh-data.titanhold.ca",
+                "intake.titanhold.ca",
+                "mcp-eng.titanhold.ca",
+                "mcp-gemini.titanhold.ca",
+                "ops.titanhold.ca",
+            ):
+                self.assertIn(f'"{host}"', waf_rules[idx]["expression"])
+
+        # http_config_settings: ceh_cfg_1 before ceh_cfg_2, starts_with prefixes, zero literal '*'
         cfg_rules = compiled["http_config_settings"]
         self.assertEqual([r["ref"] for r in cfg_rules], ["ceh_cfg_1", "ceh_cfg_2"])
         self.assertTrue(cfg_rules[0]["action_parameters"]["disable_rum"])
+        cfg2_expr = cfg_rules[1]["expression"]
+        self.assertNotIn("*", cfg2_expr)
+        self.assertIn('http.host eq "intake.titanhold.ca"', cfg2_expr)
+        self.assertIn('starts_with(http.request.uri.path, "/api/")', cfg2_expr)
+        self.assertIn('starts_with(http.request.uri.path, "/watchdog/lease/")', cfg2_expr)
 
+        # http_response_headers_transform: ceh_hdr_1 strictly before ceh_hdr_2
+        hdr_rules = compiled["http_response_headers_transform"]
+        self.assertEqual([r["ref"] for r in hdr_rules], ["ceh_hdr_1", "ceh_hdr_2"])
+        self.assertEqual(hdr_rules[0]["expression"], "true")
+
+        # http_request_cache_settings: respect_origin TTLs + query_string exclude all cache_key
         eyeeh_cache = compiled["http_request_cache_settings"][0]["action_parameters"]
         self.assertEqual(eyeeh_cache["edge_ttl"]["mode"], "respect_origin")
         self.assertEqual(eyeeh_cache["browser_ttl"]["mode"], "respect_origin")
+        self.assertTrue(eyeeh_cache["cache_key"]["custom_key"]["query_string"]["exclude"]["all"])
 
         cmds_11 = cze.format_cf_commands("titanhold.ca", Path("output"), "1.1")
         cmds_12 = cze.format_cf_commands("titanhold.ca", Path("output"), "1.2")
         self.assertTrue(cmds_11[0].startswith("cf rulesets entrypoint replace http_request_firewall_custom --zone titanhold.ca --validate-only"))
         self.assertTrue(cmds_12[0].startswith("cf rulesets entrypoint replace --zone-name titanhold.ca --phase http_request_firewall_custom --validate-only"))
+
+    def test_compiler_and_bic_fail_closed_guards(self) -> None:
+        import compile_zone_entrypoints as cze
+
+        # 1. BIC paths must reject literal '*' wildcards
+        with self.assertRaises(ValueError) as ctx:
+            ah._build_config_rules({
+                "disable_rum_all": True,
+                "bic_exempt_endpoints": [{"host": "ops.titanhold.ca", "paths": ["/api/*"]}],
+            })
+        self.assertIn("path_prefixes", str(ctx.exception))
+
+        # 2. Compiler refuses toy ASN counts below min_asns
+        frags_dir = ROOT_DIR / "zones" / "titanhold.ca.d"
+        tiny_backup = {
+            "rules": [
+                {"ref": "ceh_waf_3", "expression": "(ip.src.asnum in {14061 16276 24940})", "action": "managed_challenge", "description": "r3", "enabled": True},
+                {"ref": "ceh_waf_5", "expression": '(http.host eq "agy-ssh.titanhold.ca" and not ip.src.asnum in {812})', "action": "block", "description": "r5", "enabled": True},
+            ]
+        }
+        with self.assertRaises(ValueError) as ctx2:
+            cze.compile_zone_entrypoints("titanhold.ca", frags_dir, tiny_backup)
+        self.assertIn("min_asns", str(ctx2.exception))
+
+        # 3. verify_live_ref_superset refuses dropping any live ceh_* rule ref
+        with self.assertRaises(ValueError) as ctx3:
+            cze.verify_live_ref_superset(
+                {"http_response_headers_transform": [{"ref": "ceh_hdr_2"}]},
+                {"http_response_headers_transform": {"rules": [{"ref": "ceh_hdr_1"}, {"ref": "ceh_hdr_2"}]}},
+            )
+        self.assertIn("ceh_hdr_1", str(ctx3.exception))
 
 
 if __name__ == "__main__":

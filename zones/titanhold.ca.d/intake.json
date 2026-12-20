@@ -6,7 +6,7 @@
   "bic_exempt_endpoints": [
     {
       "host": "intake.titanhold.ca",
-      "paths": ["/v1/reports", "/mcp"]
+      "all_paths": true
     }
   ]
 }

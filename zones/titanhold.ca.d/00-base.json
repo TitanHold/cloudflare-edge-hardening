@@ -1,0 +1,23 @@
+{
+  "service": "base",
+  "compact_method_exempt_hosts": [],
+  "skip_hosts": ["agy-ssh.titanhold.ca"],
+  "exempt_paths": ["/.well-known/mta-sts.txt"],
+  "extra_blocked_prefixes": ["/scripts/"],
+  "bic_exempt_endpoints": [],
+  "response_headers_rules": [
+    {
+      "ref": "ceh_hdr_1",
+      "description": "Set Cross-Origin-Opener-Policy, Cross-Origin-Resource-Policy",
+      "expression": "true",
+      "action": "rewrite",
+      "enabled": true,
+      "action_parameters": {
+        "headers": {
+          "Cross-Origin-Opener-Policy": { "operation": "set", "value": "same-origin" },
+          "Cross-Origin-Resource-Policy": { "operation": "set", "value": "same-origin" }
+        }
+      }
+    }
+  ]
+}

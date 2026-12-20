@@ -1,7 +1,7 @@
 {
   "service": "ops",
   "compact_method_exempt_hosts": ["ops.titanhold.ca"],
-  "skip_hosts": [],
+  "skip_hosts": ["ops.titanhold.ca"],
   "exempt_paths": [],
   "bic_exempt_endpoints": [
     {
@@ -12,9 +12,13 @@
         "/intake/analyze",
         "/analytics/export",
         "/healthz",
-        "/api/*",
-        "/watchdog/leases",
-        "/watchdog/lease/*"
+        "/llms.txt",
+        "/llms-full.txt",
+        "/watchdog/leases"
+      ],
+      "path_prefixes": [
+        "/api/",
+        "/watchdog/lease/"
       ]
     }
   ]
