@@ -570,18 +570,17 @@ class TestApplyHardening(unittest.TestCase):
         for must_block in ('lower(http.request.uri.path) contains "/.git/"', '"/.env."', '"wlwmanifest.xml"', '"sqlmap"', '"/scripts/"'):
             self.assertIn(must_block, r1)
 
-        # Rules 2-4 must preserve extracted ASNs and active skip_hosts (excluding decommissioned agy-ssh)
+        # Rules 2-4 must preserve extracted ASNs and active skip_hosts (excluding decommissioned agy-ssh),
+        # while enforcing Rule 2 (Tor + IP threat list) on public eyeeh-data and intake endpoints.
         self.assertEqual(cze.extract_live_asns({"rules": waf_rules}), synthetic_asns)
         for idx in (1, 2, 3):
             self.assertNotIn('"agy-ssh.titanhold.ca"', waf_rules[idx]["expression"])
-            for host in (
-                "eyeeh-data.titanhold.ca",
-                "intake.titanhold.ca",
-                "mcp-eng.titanhold.ca",
-                "mcp-gemini.titanhold.ca",
-                "ops.titanhold.ca",
-            ):
+            for host in ("mcp-eng.titanhold.ca", "mcp-gemini.titanhold.ca", "ops.titanhold.ca"):
                 self.assertIn(f'"{host}"', waf_rules[idx]["expression"])
+        for public_host in ("eyeeh-data.titanhold.ca", "intake.titanhold.ca"):
+            self.assertNotIn(f'"{public_host}"', waf_rules[1]["expression"])
+            self.assertIn(f'"{public_host}"', waf_rules[2]["expression"])
+            self.assertIn(f'"{public_host}"', waf_rules[3]["expression"])
 
         # http_config_settings: ceh_cfg_1 before ceh_cfg_2, starts_with prefixes, zero literal '*'
         cfg_rules = compiled["http_config_settings"]

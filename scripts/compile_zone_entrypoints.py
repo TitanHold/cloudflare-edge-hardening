@@ -47,6 +47,7 @@ def load_zone_fragments(fragments_dir: Path) -> dict:
     merged: dict = {
         "compact_method_exempt_hosts": [],
         "skip_hosts": [],
+        "enforce_rule2_hosts": [],
         "exempt_paths": [],
         "extra_blocked_prefixes": [],
         "endpoint_exceptions": [],
@@ -58,6 +59,7 @@ def load_zone_fragments(fragments_dir: Path) -> dict:
     dedup_keys = (
         "compact_method_exempt_hosts",
         "skip_hosts",
+        "enforce_rule2_hosts",
         "exempt_paths",
         "extra_blocked_prefixes",
     )
@@ -169,6 +171,7 @@ def compile_zone_entrypoints(
     frag = load_zone_fragments(fragments_dir)
     waf5 = extract_live_rule_by_ref(live_waf_backup, "ceh_waf_5")
     skip_hosts = list(dict.fromkeys([*(base_skip_hosts or []), *frag["skip_hosts"]]))
+    enforce_rule2_hosts = list(dict.fromkeys(frag["enforce_rule2_hosts"]))
     exempt_paths = list(dict.fromkeys(frag["exempt_paths"]))
     resolved_extra_prefixes = (
         list(extra_prefixes)
@@ -198,6 +201,7 @@ def compile_zone_entrypoints(
             "profile": "open_source",
             "allow_zaraz_post": False,
             "skip_hosts": skip_hosts,
+            "enforce_rule2_hosts": enforce_rule2_hosts,
             "exempt_paths": exempt_paths,
             "endpoint_exceptions": frag["endpoint_exceptions"],
             "compact_method_exempt_hosts": compact_method_hosts,
