@@ -791,7 +791,18 @@ def build_waf_rules_bundle(
             compact_method_exempt_hosts=compact_method_exempt_hosts,
         )
         exempt_clause = build_exempt_clause(zname, list(cfg.get("exempt_paths") or []))
-        host_guard = build_host_guard(zname, list(cfg.get("skip_hosts") or []))
+        skip_hosts_list = list(cfg.get("skip_hosts") or [])
+        enforce_r2_set = {
+            _validate_wf_host(h, zname)
+            for h in (cfg.get("enforce_rule2_hosts") or [])
+            if h and h.strip()
+        }
+        r2_skip_hosts = [
+            h for h in skip_hosts_list
+            if h and h.strip() and _validate_wf_host(h, zname) not in enforce_r2_set
+        ]
+        host_guard_r2 = build_host_guard(zname, r2_skip_hosts)
+        host_guard = build_host_guard(zname, skip_hosts_list)
         ep_r2 = _build_endpoint_rule_guard(zname, endpoint_exceptions, 2)
         ep_r3 = _build_endpoint_rule_guard(zname, endpoint_exceptions, 3)
         ep_r4 = _build_endpoint_rule_guard(zname, endpoint_exceptions, 4)
@@ -800,7 +811,7 @@ def build_waf_rules_bundle(
         if profile == "open_source":
             r2_expr = (
                 f'((ip.src.continent eq "T1" or ip.src.country eq "XX" '
-                f'or ip.src in ${list_name}) and {exempt_clause}{host_guard}{ep_r2} and not cf.client.bot)'
+                f'or ip.src in ${list_name}) and {exempt_clause}{host_guard_r2}{ep_r2} and not cf.client.bot)'
             )
             r3_expr = f"(ip.src.asnum in {{{asns_expr}}} and {exempt_clause}{host_guard}{ep_r3} and not cf.client.bot)"
             r4_expr = (
@@ -852,7 +863,7 @@ def build_waf_rules_bundle(
         r2_expr = (
             f'((ip.src.continent eq "T1" or ip.src.country eq "XX" '
             f'or not ip.src.country in {{{countries_expr}}} '
-            f'or ip.src in ${list_name}) and {exempt_clause}{host_guard}{ep_r2} and not cf.client.bot)'
+            f'or ip.src in ${list_name}) and {exempt_clause}{host_guard_r2}{ep_r2} and not cf.client.bot)'
         )
         r3_expr = f"(ip.src.asnum in {{{asns_expr}}} and {exempt_clause}{host_guard}{ep_r3} and not cf.client.bot)"
 

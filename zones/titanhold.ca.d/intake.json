@@ -2,6 +2,7 @@
   "service": "intake",
   "compact_method_exempt_hosts": ["intake.titanhold.ca"],
   "skip_hosts": ["intake.titanhold.ca"],
+  "enforce_rule2_hosts": ["intake.titanhold.ca"],
   "exempt_paths": ["/.well-known/agent-intake.json"],
   "bic_exempt_endpoints": [
     {
