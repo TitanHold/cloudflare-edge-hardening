@@ -7,6 +7,7 @@
   "endpoint_exceptions": [
     {
       "host": "data.eyeeh.ca",
+      "allow_options": true,
       "allowed_paths_only": [
         "/v1/status.json",
         "/v1/history-24h.json",
