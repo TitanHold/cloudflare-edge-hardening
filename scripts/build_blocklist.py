@@ -675,6 +675,7 @@ def build_waf_rules_bundle(
         allow_zaraz_post: bool = True,
         allow_post_paths: list[str] | None = None,
         endpoint_exceptions: list[dict] | None = None,
+        compact_method_exempt_hosts: list[str] | None = None,
     ) -> str:
         post_clauses: list[str] = []
         if allow_zaraz_post:
@@ -686,11 +687,19 @@ def build_waf_rules_bundle(
         post_expr = (
             post_clauses[0] if len(post_clauses) == 1 else f"({' or '.join(post_clauses)})"
         )
+        method_guard = ""
+        if compact_method_exempt_hosts:
+            valid_hosts = [_validate_wf_host(h, zname) for h in compact_method_exempt_hosts if h and h.strip()]
+            if len(valid_hosts) == 1:
+                method_guard = f' and http.host ne "{valid_hosts[0]}"'
+            elif valid_hosts:
+                hosts_expr = " ".join(f'"{h}"' for h in sorted(dict.fromkeys(valid_hosts)))
+                method_guard = f" and not http.host in {{{hosts_expr}}}"
         ep_r1_clauses = _build_endpoint_r1_clauses(zname, endpoint_exceptions)
         ep_r1_suffix = "".join(f" and not {c}" for c in ep_r1_clauses)
         r1 = (
             '((not http.request.method in {"GET" "HEAD"} '
-            f'and not (http.request.method eq "POST" and {post_expr}){ep_r1_suffix}) '
+            f'and not (http.request.method eq "POST" and {post_expr}){method_guard}{ep_r1_suffix}) '
             'or (starts_with(http.host, "mta-sts.") and http.request.uri.path ne "/.well-known/mta-sts.txt") '
             'or lower(http.request.uri.path) in {"/agents.md" "/readme.md" "/.gitignore" "/.gitattributes" "/_headers" "/_redirects" "/.env" "/.ds_store" "/wp-login.php" "/xmlrpc.php"} '
             'or starts_with(lower(http.request.uri.path), "/.git/") '
@@ -707,12 +716,7 @@ def build_waf_rules_bundle(
             'or starts_with(lower(http.request.uri.path), "/cgi-bin/") '
             'or starts_with(lower(http.request.uri.path), "/vendor/phpunit") '
             'or starts_with(lower(http.request.uri.path), "/actuator") '
-            'or ends_with(lower(http.request.uri.path), ".php") '
-            'or ends_with(lower(http.request.uri.path), ".asp") '
-            'or ends_with(lower(http.request.uri.path), ".aspx") '
-            'or ends_with(lower(http.request.uri.path), ".jsp") '
-            'or ends_with(lower(http.request.uri.path), ".sql") '
-            'or ends_with(lower(http.request.uri.path), ".bak") '
+            'or http.request.uri.path.extension in {"php" "asp" "aspx" "jsp" "sql" "bak"} '
             'or ends_with(lower(http.request.uri.path), ".env") '
             'or lower(http.request.uri.path) contains ".." '
             'or lower(http.request.uri.query) contains "../" '
@@ -776,6 +780,7 @@ def build_waf_rules_bundle(
         allow_zaraz_post = bool(cfg.get("allow_zaraz_post", True))
         allow_post_paths = list(cfg.get("allow_post_paths") or [])
         endpoint_exceptions = list(cfg.get("endpoint_exceptions") or [])
+        compact_method_exempt_hosts = list(cfg.get("compact_method_exempt_hosts") or [])
         extra_rules = _copy_extra_rules(zname, list(cfg.get("extra_rules") or []))
         r1_expr = build_r1(
             zname,
@@ -783,6 +788,7 @@ def build_waf_rules_bundle(
             allow_zaraz_post=allow_zaraz_post,
             allow_post_paths=allow_post_paths,
             endpoint_exceptions=endpoint_exceptions,
+            compact_method_exempt_hosts=compact_method_exempt_hosts,
         )
         exempt_clause = build_exempt_clause(zname, list(cfg.get("exempt_paths") or []))
         host_guard = build_host_guard(zname, list(cfg.get("skip_hosts") or []))

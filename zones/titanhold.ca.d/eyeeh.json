@@ -1,0 +1,53 @@
+{
+  "service": "eyeeh",
+  "compact_method_exempt_hosts": ["eyeeh-data.titanhold.ca"],
+  "skip_hosts": ["eyeeh-data.titanhold.ca"],
+  "exempt_paths": [],
+  "bic_exempt_endpoints": [],
+  "cache_rules": [
+    {
+      "ref": "ceh_cache_eyeeh_data",
+      "description": "Respect origin TTLs on eyeeh-data.titanhold.ca R2 snapshots",
+      "expression": "(http.host eq \"eyeeh-data.titanhold.ca\")",
+      "action": "set_cache_settings",
+      "enabled": true,
+      "action_parameters": {
+        "cache": true,
+        "edge_ttl": { "mode": "respect_origin" },
+        "browser_ttl": { "mode": "respect_origin" }
+      }
+    }
+  ],
+  "request_transform_rules": [
+    {
+      "ref": "ceh_rw_eyeeh_strip_qs",
+      "description": "Strip query strings on eyeeh-data.titanhold.ca",
+      "expression": "(http.host eq \"eyeeh-data.titanhold.ca\" and http.request.uri.query ne \"\")",
+      "action": "rewrite",
+      "enabled": true,
+      "action_parameters": {
+        "uri": {
+          "query": { "value": "" }
+        }
+      }
+    }
+  ],
+  "response_headers_rules": [
+    {
+      "ref": "ceh_hdr_2",
+      "description": "EyeEh R2 snapshot CORS/CORP/CSP headers",
+      "expression": "(http.host eq \"eyeeh-data.titanhold.ca\")",
+      "action": "rewrite",
+      "enabled": true,
+      "action_parameters": {
+        "headers": {
+          "Cross-Origin-Resource-Policy": { "operation": "set", "value": "cross-origin" },
+          "Access-Control-Allow-Origin": { "operation": "set", "value": "*" },
+          "X-Content-Type-Options": { "operation": "set", "value": "nosniff" },
+          "Content-Security-Policy": { "operation": "set", "value": "default-src 'none'; sandbox" },
+          "Referrer-Policy": { "operation": "set", "value": "no-referrer" }
+        }
+      }
+    }
+  ]
+}

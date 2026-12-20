@@ -1,0 +1,16 @@
+{
+  "service": "mcp-portal",
+  "compact_method_exempt_hosts": ["mcp-eng.titanhold.ca", "mcp-gemini.titanhold.ca"],
+  "skip_hosts": ["mcp-eng.titanhold.ca", "mcp-gemini.titanhold.ca"],
+  "exempt_paths": [],
+  "bic_exempt_endpoints": [
+    {
+      "host": "mcp-gemini.titanhold.ca",
+      "all_paths": true
+    },
+    {
+      "host": "mcp-eng.titanhold.ca",
+      "all_paths": true
+    }
+  ]
+}

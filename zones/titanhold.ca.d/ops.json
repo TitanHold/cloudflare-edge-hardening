@@ -1,0 +1,21 @@
+{
+  "service": "ops",
+  "compact_method_exempt_hosts": ["ops.titanhold.ca"],
+  "skip_hosts": [],
+  "exempt_paths": [],
+  "bic_exempt_endpoints": [
+    {
+      "host": "ops.titanhold.ca",
+      "paths": [
+        "/webhooks/github",
+        "/mcp",
+        "/intake/analyze",
+        "/analytics/export",
+        "/healthz",
+        "/api/*",
+        "/watchdog/leases",
+        "/watchdog/lease/*"
+      ]
+    }
+  ]
+}
