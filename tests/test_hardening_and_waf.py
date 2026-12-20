@@ -519,6 +519,50 @@ class TestApplyHardening(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_compact_method_exempt_hosts_and_declarative_zone_compiler(self) -> None:
+        import compile_zone_entrypoints as cze
+
+        synthetic_w5_expr = '(http.host eq "agy-ssh.titanhold.ca" and not ip.src.asnum in {812 13335 15169})'
+        backup = {
+            "result": {
+                "rules": [
+                    {
+                        "id": "r5",
+                        "ref": "ceh_waf_5",
+                        "description": "Restrict agy-ssh.titanhold.ca to vetted ASNs",
+                        "action": "block",
+                        "enabled": True,
+                        "expression": synthetic_w5_expr,
+                    }
+                ]
+            }
+        }
+        frags_dir = ROOT_DIR / "zones" / "titanhold.ca.d"
+        compiled = cze.compile_zone_entrypoints("titanhold.ca", frags_dir, backup)
+        waf_rules = compiled["http_request_firewall_custom"]
+        self.assertEqual(len(waf_rules), 5)
+        self.assertEqual(waf_rules[4]["ref"], "ceh_waf_5")
+        self.assertEqual(waf_rules[4]["expression"], synthetic_w5_expr)
+
+        r1 = waf_rules[0]["expression"]
+        self.assertLess(len(r1), cze.CEH_WAF_1_MAX_CHARS, f"ceh_waf_1 too long: {len(r1)}")
+        self.assertIn('not http.host in {"eyeeh-data.titanhold.ca" "intake.titanhold.ca" "mcp-eng.titanhold.ca" "mcp-gemini.titanhold.ca" "ops.titanhold.ca"}', r1)
+        for must_block in ('"/.git/"', '"/.env."', '"wlwmanifest.xml"', '"sqlmap"', '"/scripts/"'):
+            self.assertIn(must_block, r1)
+
+        cfg_rules = compiled["http_config_settings"]
+        self.assertEqual([r["ref"] for r in cfg_rules], ["ceh_cfg_1", "ceh_cfg_2"])
+        self.assertTrue(cfg_rules[0]["action_parameters"]["disable_rum"])
+
+        eyeeh_cache = compiled["http_request_cache_settings"][0]["action_parameters"]
+        self.assertEqual(eyeeh_cache["edge_ttl"]["mode"], "respect_origin")
+        self.assertEqual(eyeeh_cache["browser_ttl"]["mode"], "respect_origin")
+
+        cmds_11 = cze.format_cf_commands("titanhold.ca", Path("output"), "1.1")
+        cmds_12 = cze.format_cf_commands("titanhold.ca", Path("output"), "1.2")
+        self.assertTrue(cmds_11[0].startswith("cf rulesets entrypoint replace http_request_firewall_custom --zone titanhold.ca --validate-only"))
+        self.assertTrue(cmds_12[0].startswith("cf rulesets entrypoint replace --zone-name titanhold.ca --phase http_request_firewall_custom --validate-only"))
+
 
 if __name__ == "__main__":
     unittest.main()
