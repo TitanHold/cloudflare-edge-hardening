@@ -245,36 +245,38 @@ def _build_config_rules(rum_cfg: dict[str, Any]) -> list[dict[str, Any]]:
         for item in bic_endpoints:
             host = _validate_wirefilter_host(str(item["host"]))
             all_paths = bool(item.get("all_paths"))
-            paths = [_validate_wirefilter_path(str(p), "bic_exempt_endpoints.paths") for p in (item.get("paths") or [])]
-            if not all_paths and not paths:
-                raise ValueError(f"bic_exempt_endpoints entry for {host} must specify at least one path or all_paths=true")
+            raw_paths = [str(p) for p in (item.get("paths") or [])]
+            raw_prefixes = [str(p) for p in (item.get("path_prefixes") or [])]
+            for p in raw_paths:
+                if "*" in p:
+                    raise ValueError(
+                        f"Wildcard '*' is not supported in Wirefilter exact bic_exempt_endpoints.paths for {host}: {p!r}; "
+                        "use path_prefixes instead"
+                    )
+            for p in raw_prefixes:
+                if "*" in p:
+                    raise ValueError(
+                        f"Wildcard '*' is not supported in bic_exempt_endpoints.path_prefixes for {host}: {p!r}"
+                    )
+            paths = [_validate_wirefilter_path(p, "bic_exempt_endpoints.paths") for p in raw_paths]
+            prefixes = [_validate_wirefilter_path(p, "bic_exempt_endpoints.path_prefixes") for p in raw_prefixes]
+            if not all_paths and not paths and not prefixes:
+                raise ValueError(
+                    f"bic_exempt_endpoints entry for {host} must specify paths, path_prefixes, or all_paths=true"
+                )
             ep_hosts.append(host)
             if all_paths:
                 ep_clauses.append(f'http.host eq "{host}"')
             else:
-                exact_paths: list[str] = []
-                prefix_paths: list[str] = []
-                for p in paths:
-                    if p.endswith("/*") and "*" not in p[:-2]:
-                        prefix = p[:-1]
-                        if prefix not in prefix_paths:
-                            prefix_paths.append(prefix)
-                    elif "*" in p:
-                        raise ValueError(
-                            f"Unsupported wildcard in bic_exempt_endpoints.paths for {host}: {p!r} "
-                            "(only trailing '/*' prefix wildcards are allowed)"
-                        )
-                    elif p not in exact_paths:
-                        exact_paths.append(p)
-                path_parts: list[str] = []
-                if len(exact_paths) == 1:
-                    path_parts.append(f'http.request.uri.path eq "{exact_paths[0]}"')
-                elif len(exact_paths) > 1:
-                    paths_expr = " ".join(f'"{p}"' for p in exact_paths)
-                    path_parts.append(f"http.request.uri.path in {{{paths_expr}}}")
-                for prefix in prefix_paths:
-                    path_parts.append(f'starts_with(http.request.uri.path, "{prefix}")')
-                path_expr = path_parts[0] if len(path_parts) == 1 else f"({' or '.join(path_parts)})"
+                match_parts: list[str] = []
+                if len(paths) == 1:
+                    match_parts.append(f'http.request.uri.path eq "{paths[0]}"')
+                elif paths:
+                    paths_expr = " ".join(f'"{p}"' for p in paths)
+                    match_parts.append(f"http.request.uri.path in {{{paths_expr}}}")
+                for pfx in prefixes:
+                    match_parts.append(f'starts_with(http.request.uri.path, "{pfx}")')
+                path_expr = match_parts[0] if len(match_parts) == 1 else f"({' or '.join(match_parts)})"
                 ep_clauses.append(f'(http.host eq "{host}" and {path_expr})')
         bic_expr = ep_clauses[0] if len(ep_clauses) == 1 else f"({' or '.join(ep_clauses)})"
         rules.append(
