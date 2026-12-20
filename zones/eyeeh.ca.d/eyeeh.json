@@ -14,7 +14,11 @@
         "/v1/incidents.json",
         "/v1/catalog.json",
         "/feed.xml",
+        "/rss.xml",
         "/v1/breaches.json",
+        "/breaches.xml",
+        "/v1/network-ca.json",
+        "/network.xml",
         "/badges/microsoft-365.svg",
         "/badges/microsoft-azure.svg",
         "/badges/google-workspace.svg",
@@ -69,6 +73,18 @@
             }
           }
         },
+        "edge_ttl": { "mode": "respect_origin" },
+        "browser_ttl": { "mode": "respect_origin" }
+      }
+    },
+    {
+      "ref": "ceh_cache_eyeeh_pages",
+      "description": "Cache eyeeh.ca HTML and discovery assets respecting origin RFC 9111 Cache-Control",
+      "expression": "(http.host eq \"eyeeh.ca\" and not starts_with(http.request.uri.path, \"/cdn-cgi/\"))",
+      "action": "set_cache_settings",
+      "enabled": true,
+      "action_parameters": {
+        "cache": true,
         "edge_ttl": { "mode": "respect_origin" },
         "browser_ttl": { "mode": "respect_origin" }
       }
