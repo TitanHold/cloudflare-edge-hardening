@@ -567,14 +567,14 @@ class TestApplyHardening(unittest.TestCase):
         self.assertIn('"/badges/microsoft-365.svg"', r1)
         self.assertIn('"/badges/cra.svg"', r1)
         self.assertIn('(http.host eq "mcp-gemini.titanhold.ca" and not http.request.uri.path in {', r1)
-        for must_block in ('"/.git/"', '"/.env."', '"wlwmanifest.xml"', '"sqlmap"', '"/scripts/"'):
+        for must_block in ('lower(http.request.uri.path) contains "/.git/"', '"/.env."', '"wlwmanifest.xml"', '"sqlmap"', '"/scripts/"'):
             self.assertIn(must_block, r1)
 
-        # Rules 2-4 must preserve extracted ASNs and skip_hosts (including agy-ssh, ops & eyeeh-data)
+        # Rules 2-4 must preserve extracted ASNs and active skip_hosts (excluding decommissioned agy-ssh)
         self.assertEqual(cze.extract_live_asns({"rules": waf_rules}), synthetic_asns)
         for idx in (1, 2, 3):
+            self.assertNotIn('"agy-ssh.titanhold.ca"', waf_rules[idx]["expression"])
             for host in (
-                "agy-ssh.titanhold.ca",
                 "eyeeh-data.titanhold.ca",
                 "intake.titanhold.ca",
                 "mcp-eng.titanhold.ca",

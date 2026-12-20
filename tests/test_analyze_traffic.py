@@ -211,6 +211,54 @@ class TestAnalyzeTraffic(unittest.TestCase):
             {"action": "block", "host": "paolucci.ca", "path": "/robots.txt", "events": 1}
         ])
 
+    def test_analyze_zone_firewall_ignores_botfight_in_rule1_and_discovery_gaps(self) -> None:
+        events = [
+            {
+                "datetime": "2026-12-20T07:00:00Z",
+                "action": "managed_challenge",
+                "source": "botFight",
+                "ruleId": "bf1",
+                "clientAsn": 45102,
+                "clientASNDescription": "Alibaba",
+                "clientCountryName": "SG",
+                "clientRequestHTTPHost": "paolucci.ca",
+                "clientRequestHTTPMethodName": "GET",
+                "clientRequestPath": "/fling.php",
+                "userAgent": "python-requests/2.34",
+            },
+            {
+                "datetime": "2026-12-20T07:01:00Z",
+                "action": "managed_challenge",
+                "source": "botFight",
+                "ruleId": "bf1",
+                "clientAsn": 45102,
+                "clientASNDescription": "Alibaba",
+                "clientCountryName": "SG",
+                "clientRequestHTTPHost": "titanhold.ca",
+                "clientRequestHTTPMethodName": "GET",
+                "clientRequestPath": "/sitemap.xml",
+                "userAgent": "python-requests/2.34",
+            },
+            {
+                "datetime": "2026-12-20T07:02:00Z",
+                "action": "managed_challenge",
+                "source": "firewallCustom",
+                "ruleId": "r3",
+                "clientAsn": 9009,
+                "clientASNDescription": "M247",
+                "clientCountryName": "CH",
+                "clientRequestHTTPHost": "guap.ca",
+                "clientRequestHTTPMethodName": "GET",
+                "clientRequestPath": "/fs2rust/.git/config",
+                "userAgent": "Mozilla/5.0",
+            },
+        ]
+        res = at.analyze_zone_firewall("guap.ca", events, known_asns=set(), truncated=False)
+        self.assertEqual(res["rule1_escalation_gaps"], [
+            {"signature": "dotenv/secret", "action": "managed_challenge", "path": "/fs2rust/.git/config", "events": 1}
+        ])
+        self.assertEqual(res["discovery_false_positives"], [])
+
     def test_analyze_zone_http_slipthrough_and_recommendations(self) -> None:
         http_groups = [
             {
