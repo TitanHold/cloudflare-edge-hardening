@@ -2,6 +2,7 @@
   "service": "eyeeh",
   "compact_method_exempt_hosts": [],
   "skip_hosts": ["eyeeh-data.titanhold.ca"],
+  "enforce_rule2_hosts": ["eyeeh-data.titanhold.ca"],
   "exempt_paths": [],
   "endpoint_exceptions": [
     {
