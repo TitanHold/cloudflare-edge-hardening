@@ -3,10 +3,33 @@
   "compact_method_exempt_hosts": ["mcp-eng.titanhold.ca", "mcp-gemini.titanhold.ca"],
   "skip_hosts": ["mcp-eng.titanhold.ca", "mcp-gemini.titanhold.ca"],
   "exempt_paths": [],
+  "endpoint_exceptions": [
+    {
+      "host": "mcp-gemini.titanhold.ca",
+      "allowed_paths_only": [
+        "/.well-known/oauth-protected-resource",
+        "/.well-known/oauth-protected-resource/mcp",
+        "/.well-known/oauth-authorization-server",
+        "/.well-known/openid-configuration",
+        "/oauth/token",
+        "/oauth/revoke",
+        "/mcp"
+      ],
+      "rules": [1]
+    }
+  ],
   "bic_exempt_endpoints": [
     {
       "host": "mcp-gemini.titanhold.ca",
-      "all_paths": true
+      "paths": [
+        "/.well-known/oauth-protected-resource",
+        "/.well-known/oauth-protected-resource/mcp",
+        "/.well-known/oauth-authorization-server",
+        "/.well-known/openid-configuration",
+        "/oauth/token",
+        "/oauth/revoke",
+        "/mcp"
+      ]
     },
     {
       "host": "mcp-eng.titanhold.ca",

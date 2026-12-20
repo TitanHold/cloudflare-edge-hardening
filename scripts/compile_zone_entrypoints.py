@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -23,8 +24,21 @@ import apply_hardening as ah
 import build_blocklist as bb
 import sync_cloudflare as sc
 
-CEH_WAF_1_MAX_CHARS = 2400
+CEH_WAF_1_MAX_CHARS = 3600
 CF_EXPR_MAX_CHARS = 4096
+DEFAULT_HDR_1_RULE: dict = {
+    "ref": "ceh_hdr_1",
+    "description": "Set Cross-Origin-Opener-Policy, Cross-Origin-Resource-Policy",
+    "expression": "true",
+    "action": "rewrite",
+    "enabled": True,
+    "action_parameters": {
+        "headers": {
+            "Cross-Origin-Opener-Policy": {"operation": "set", "value": "same-origin"},
+            "Cross-Origin-Resource-Policy": {"operation": "set", "value": "same-origin"},
+        }
+    },
+}
 
 
 def load_zone_fragments(fragments_dir: Path) -> dict:
@@ -35,6 +49,7 @@ def load_zone_fragments(fragments_dir: Path) -> dict:
         "compact_method_exempt_hosts": [],
         "skip_hosts": [],
         "exempt_paths": [],
+        "endpoint_exceptions": [],
         "bic_exempt_endpoints": [],
         "cache_rules": [],
         "request_transform_rules": [],
@@ -46,6 +61,7 @@ def load_zone_fragments(fragments_dir: Path) -> dict:
             "compact_method_exempt_hosts",
             "skip_hosts",
             "exempt_paths",
+            "endpoint_exceptions",
             "bic_exempt_endpoints",
             "cache_rules",
             "request_transform_rules",
@@ -68,6 +84,20 @@ def extract_live_rule_by_ref(backup_payload: dict, ref: str) -> dict:
     raise ValueError(f"required live rule {ref!r} not found in backup payload")
 
 
+def extract_live_rule3_asns(backup_payload: dict) -> list[int] | None:
+    """Extract sorted live ASNs from ceh_waf_3 in a WAF backup so compilation preserves live ASN coverage."""
+    rs = backup_payload.get("result") or backup_payload
+    for rule in rs.get("rules") or []:
+        if rule.get("ref") == "ceh_waf_3":
+            expr = str(rule.get("expression") or "")
+            m = re.search(r"ip\.src\.asnum\s+in\s+\{([^}]+)\}", expr)
+            if m:
+                asns = sorted({int(tok) for tok in re.findall(r"\d+", m.group(1))})
+                if asns:
+                    return asns
+    return None
+
+
 def compile_zone_entrypoints(
     zone_name: str,
     fragments_dir: Path,
@@ -83,6 +113,12 @@ def compile_zone_entrypoints(
     skip_hosts = list(dict.fromkeys([*(base_skip_hosts or ["agy-ssh.titanhold.ca"]), *frag["skip_hosts"]]))
     exempt_paths = list(dict.fromkeys(["/.well-known/mta-sts.txt", *frag["exempt_paths"]]))
 
+    compact_method_hosts = sorted(frag["compact_method_exempt_hosts"])
+    if "eyeeh-data.titanhold.ca" in compact_method_hosts:
+        raise ValueError(
+            "eyeeh-data.titanhold.ca must NOT be in compact_method_exempt_hosts (EyeEh E4/E8 requires GET/HEAD-only)"
+        )
+
     z_cfg = {
         "name": zone_name,
         "waf": {
@@ -90,7 +126,8 @@ def compile_zone_entrypoints(
             "allow_zaraz_post": False,
             "skip_hosts": skip_hosts,
             "exempt_paths": exempt_paths,
-            "compact_method_exempt_hosts": sorted(frag["compact_method_exempt_hosts"]),
+            "endpoint_exceptions": frag["endpoint_exceptions"],
+            "compact_method_exempt_hosts": compact_method_hosts,
             "extra_rules": [waf5],
         },
         "rum_config_rule": {
@@ -98,7 +135,11 @@ def compile_zone_entrypoints(
             "bic_exempt_endpoints": frag["bic_exempt_endpoints"],
         },
     }
-    asn_list = sorted(asns) if asns is not None else [14061, 16276, 24940]
+    if asns is not None:
+        asn_list = sorted(asns)
+    else:
+        live_asns = extract_live_rule3_asns(live_waf_backup)
+        asn_list = live_asns if live_asns is not None else [14061, 16276, 24940]
     bundle = bb.build_waf_rules_bundle(
         waf_blocked_asns=asn_list,
         list_name=list_name,
@@ -129,21 +170,36 @@ def compile_zone_entrypoints(
     if cfg_rules[0].get("action_parameters", {}).get("disable_rum") is not True:
         raise ValueError("ceh_cfg_1 must enforce disable_rum: true")
 
-    # Fail-closed cache TTL invariant for eyeeh-data
+    # Fail-closed cache TTL & query-string shield invariants for eyeeh-data (EyeEh E4)
     for cr in frag["cache_rules"]:
         if cr.get("ref") == "ceh_cache_eyeeh_data":
             ap = cr.get("action_parameters") or {}
+            if ap.get("cache") is not True:
+                raise ValueError("ceh_cache_eyeeh_data must set cache = true")
             if (ap.get("edge_ttl") or {}).get("mode") != "respect_origin":
                 raise ValueError("ceh_cache_eyeeh_data must set edge_ttl.mode = 'respect_origin'")
             if (ap.get("browser_ttl") or {}).get("mode") != "respect_origin":
                 raise ValueError("ceh_cache_eyeeh_data must set browser_ttl.mode = 'respect_origin'")
+            qs_excl = (((ap.get("cache_key") or {}).get("custom_key") or {}).get("query_string") or {}).get("exclude") or {}
+            if qs_excl.get("all") is not True:
+                raise ValueError("ceh_cache_eyeeh_data must set cache_key.custom_key.query_string.exclude.all = true")
+
+    # Preserve baseline ceh_hdr_1 strictly before fragment header rules (e.g. ceh_hdr_2)
+    frag_hdrs = list(frag["response_headers_rules"])
+    has_hdr_1 = any(r.get("ref") == "ceh_hdr_1" for r in frag_hdrs)
+    hdr_rules = frag_hdrs if has_hdr_1 else [DEFAULT_HDR_1_RULE, *frag_hdrs]
+    if any(r.get("ref") == "ceh_hdr_2" for r in hdr_rules):
+        idx_hdr1 = next((i for i, r in enumerate(hdr_rules) if r.get("ref") == "ceh_hdr_1"), -1)
+        idx_hdr2 = next((i for i, r in enumerate(hdr_rules) if r.get("ref") == "ceh_hdr_2"), -1)
+        if idx_hdr1 < 0 or idx_hdr2 <= idx_hdr1:
+            raise ValueError("http_response_headers_transform must order ceh_hdr_1 strictly before ceh_hdr_2")
 
     return {
         "http_request_firewall_custom": waf_rules,
         "http_config_settings": cfg_rules,
         "http_request_cache_settings": frag["cache_rules"],
         "http_request_transform": frag["request_transform_rules"],
-        "http_response_headers_transform": frag["response_headers_rules"],
+        "http_response_headers_transform": hdr_rules,
     }
 
 

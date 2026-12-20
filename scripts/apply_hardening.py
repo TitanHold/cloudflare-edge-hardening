@@ -252,11 +252,29 @@ def _build_config_rules(rum_cfg: dict[str, Any]) -> list[dict[str, Any]]:
             if all_paths:
                 ep_clauses.append(f'http.host eq "{host}"')
             else:
-                if len(paths) == 1:
-                    path_expr = f'http.request.uri.path eq "{paths[0]}"'
-                else:
-                    paths_expr = " ".join(f'"{p}"' for p in paths)
-                    path_expr = f"http.request.uri.path in {{{paths_expr}}}"
+                exact_paths: list[str] = []
+                prefix_paths: list[str] = []
+                for p in paths:
+                    if p.endswith("/*") and "*" not in p[:-2]:
+                        prefix = p[:-1]
+                        if prefix not in prefix_paths:
+                            prefix_paths.append(prefix)
+                    elif "*" in p:
+                        raise ValueError(
+                            f"Unsupported wildcard in bic_exempt_endpoints.paths for {host}: {p!r} "
+                            "(only trailing '/*' prefix wildcards are allowed)"
+                        )
+                    elif p not in exact_paths:
+                        exact_paths.append(p)
+                path_parts: list[str] = []
+                if len(exact_paths) == 1:
+                    path_parts.append(f'http.request.uri.path eq "{exact_paths[0]}"')
+                elif len(exact_paths) > 1:
+                    paths_expr = " ".join(f'"{p}"' for p in exact_paths)
+                    path_parts.append(f"http.request.uri.path in {{{paths_expr}}}")
+                for prefix in prefix_paths:
+                    path_parts.append(f'starts_with(http.request.uri.path, "{prefix}")')
+                path_expr = path_parts[0] if len(path_parts) == 1 else f"({' or '.join(path_parts)})"
                 ep_clauses.append(f'(http.host eq "{host}" and {path_expr})')
         bic_expr = ep_clauses[0] if len(ep_clauses) == 1 else f"({' or '.join(ep_clauses)})"
         rules.append(

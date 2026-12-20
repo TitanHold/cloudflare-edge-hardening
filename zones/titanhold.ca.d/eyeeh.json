@@ -1,18 +1,73 @@
 {
   "service": "eyeeh",
-  "compact_method_exempt_hosts": ["eyeeh-data.titanhold.ca"],
+  "compact_method_exempt_hosts": [],
   "skip_hosts": ["eyeeh-data.titanhold.ca"],
   "exempt_paths": [],
+  "endpoint_exceptions": [
+    {
+      "host": "eyeeh-data.titanhold.ca",
+      "allowed_paths_only": [
+        "/v1/status.json",
+        "/v1/history-24h.json",
+        "/v1/history-90d.json",
+        "/v1/incidents.json",
+        "/v1/catalog.json",
+        "/feed.xml",
+        "/v1/breaches.json",
+        "/badges/microsoft-365.svg",
+        "/badges/microsoft-azure.svg",
+        "/badges/google-workspace.svg",
+        "/badges/google-cloud.svg",
+        "/badges/aws.svg",
+        "/badges/cloudflare.svg",
+        "/badges/github.svg",
+        "/badges/slack.svg",
+        "/badges/zoom.svg",
+        "/badges/atlassian.svg",
+        "/badges/1password.svg",
+        "/badges/okta.svg",
+        "/badges/cisco-duo.svg",
+        "/badges/ubiquiti.svg",
+        "/badges/synology.svg",
+        "/badges/ring.svg",
+        "/badges/cisco-meraki.svg",
+        "/badges/clover.svg",
+        "/badges/shopify.svg",
+        "/badges/square.svg",
+        "/badges/stripe.svg",
+        "/badges/moneris.svg",
+        "/badges/interac.svg",
+        "/badges/intuit-quickbooks.svg",
+        "/badges/xero.svg",
+        "/badges/wagepoint.svg",
+        "/badges/dayforce.svg",
+        "/badges/rogers.svg",
+        "/badges/bell.svg",
+        "/badges/telus.svg",
+        "/badges/canada-post.svg",
+        "/badges/purolator.svg",
+        "/badges/cra.svg"
+      ],
+      "rules": [1]
+    }
+  ],
   "bic_exempt_endpoints": [],
   "cache_rules": [
     {
       "ref": "ceh_cache_eyeeh_data",
-      "description": "Respect origin TTLs on eyeeh-data.titanhold.ca R2 snapshots",
+      "description": "Cache eyeeh-data.titanhold.ca respecting origin RFC 9111 Cache-Control",
       "expression": "(http.host eq \"eyeeh-data.titanhold.ca\")",
       "action": "set_cache_settings",
       "enabled": true,
       "action_parameters": {
         "cache": true,
+        "cache_key": {
+          "custom_key": {
+            "query_string": {
+              "exclude": { "all": true }
+            }
+          }
+        },
         "edge_ttl": { "mode": "respect_origin" },
         "browser_ttl": { "mode": "respect_origin" }
       }
@@ -21,7 +76,7 @@
   "request_transform_rules": [
     {
       "ref": "ceh_rw_eyeeh_strip_qs",
-      "description": "Strip query strings on eyeeh-data.titanhold.ca",
+      "description": "Strip query strings on eyeeh-data.titanhold.ca to prevent R2 cache busting",
       "expression": "(http.host eq \"eyeeh-data.titanhold.ca\" and http.request.uri.query ne \"\")",
       "action": "rewrite",
       "enabled": true,
@@ -35,7 +90,7 @@
   "response_headers_rules": [
     {
       "ref": "ceh_hdr_2",
-      "description": "EyeEh R2 snapshot CORS/CORP/CSP headers",
+      "description": "Set cross-origin and sandbox security response headers on eyeeh-data.titanhold.ca",
       "expression": "(http.host eq \"eyeeh-data.titanhold.ca\")",
       "action": "rewrite",
       "enabled": true,

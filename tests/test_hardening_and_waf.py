@@ -527,13 +527,21 @@ class TestApplyHardening(unittest.TestCase):
             "result": {
                 "rules": [
                     {
+                        "id": "r3",
+                        "ref": "ceh_waf_3",
+                        "description": "Live ASN challenge rule",
+                        "action": "managed_challenge",
+                        "enabled": True,
+                        "expression": "(ip.src.asnum in {14061 16276 24940 63949} and not cf.client.bot)",
+                    },
+                    {
                         "id": "r5",
                         "ref": "ceh_waf_5",
                         "description": "Restrict agy-ssh.titanhold.ca to vetted ASNs",
                         "action": "block",
                         "enabled": True,
                         "expression": synthetic_w5_expr,
-                    }
+                    },
                 ]
             }
         }
@@ -546,17 +554,62 @@ class TestApplyHardening(unittest.TestCase):
 
         r1 = waf_rules[0]["expression"]
         self.assertLess(len(r1), cze.CEH_WAF_1_MAX_CHARS, f"ceh_waf_1 too long: {len(r1)}")
-        self.assertIn('not http.host in {"eyeeh-data.titanhold.ca" "intake.titanhold.ca" "mcp-eng.titanhold.ca" "mcp-gemini.titanhold.ca" "ops.titanhold.ca"}', r1)
+        # eyeeh-data.titanhold.ca must NOT be method-exempt (E4/E8: GET/HEAD-only + 40-path lock)
+        self.assertIn(
+            'not http.host in {"intake.titanhold.ca" "mcp-eng.titanhold.ca" "mcp-gemini.titanhold.ca" "ops.titanhold.ca"}',
+            r1,
+        )
+        self.assertNotIn('"eyeeh-data.titanhold.ca" "intake.titanhold.ca"', r1)
+        self.assertIn('(http.host eq "eyeeh-data.titanhold.ca" and not http.request.uri.path in {', r1)
+        self.assertIn('"/v1/breaches.json"', r1)
+        self.assertIn('"/badges/microsoft-365.svg"', r1)
+        self.assertIn('"/badges/cra.svg"', r1)
+        self.assertIn('(http.host eq "mcp-gemini.titanhold.ca" and not http.request.uri.path in {', r1)
         for must_block in ('"/.git/"', '"/.env."', '"wlwmanifest.xml"', '"sqlmap"', '"/scripts/"'):
             self.assertIn(must_block, r1)
+
+        # Live ceh_waf_3 ASNs preserved from backup + eyeeh-data & ops in skip_hosts
+        self.assertIn("ip.src.asnum in {14061 16276 24940 63949}", waf_rules[2]["expression"])
+        for idx in (1, 2, 3):
+            self.assertIn('"eyeeh-data.titanhold.ca"', waf_rules[idx]["expression"])
+            self.assertIn('"ops.titanhold.ca"', waf_rules[idx]["expression"])
 
         cfg_rules = compiled["http_config_settings"]
         self.assertEqual([r["ref"] for r in cfg_rules], ["ceh_cfg_1", "ceh_cfg_2"])
         self.assertTrue(cfg_rules[0]["action_parameters"]["disable_rum"])
+        self.assertIn('starts_with(http.request.uri.path, "/api/")', cfg_rules[1]["expression"])
+        self.assertIn('starts_with(http.request.uri.path, "/watchdog/lease/")', cfg_rules[1]["expression"])
+        self.assertNotIn('"/api/*"', cfg_rules[1]["expression"])
+        self.assertIn('"/v1/challenge"', cfg_rules[1]["expression"])
+        self.assertIn('"/.well-known/oauth-authorization-server"', cfg_rules[1]["expression"])
 
         eyeeh_cache = compiled["http_request_cache_settings"][0]["action_parameters"]
+        self.assertTrue(eyeeh_cache["cache"])
+        self.assertTrue(eyeeh_cache["cache_key"]["custom_key"]["query_string"]["exclude"]["all"])
         self.assertEqual(eyeeh_cache["edge_ttl"]["mode"], "respect_origin")
         self.assertEqual(eyeeh_cache["browser_ttl"]["mode"], "respect_origin")
+
+        hdr_rules = compiled["http_response_headers_transform"]
+        self.assertEqual([r["ref"] for r in hdr_rules], ["ceh_hdr_1", "ceh_hdr_2"])
+        self.assertEqual(hdr_rules[0]["expression"], "true")
+        self.assertEqual(hdr_rules[1]["expression"], '(http.host eq "eyeeh-data.titanhold.ca")')
+
+        # Fail-closed checks: reject eyeeh-data method exemption or missing query_string.exclude.all
+        with tempfile.TemporaryDirectory() as td:
+            bad_dir = Path(td)
+            for p in frags_dir.glob("*.json"):
+                (bad_dir / p.name).write_text(p.read_text(encoding="utf-8"), encoding="utf-8")
+            bad_eyeeh = json.loads((bad_dir / "eyeeh.json").read_text(encoding="utf-8"))
+            bad_eyeeh["compact_method_exempt_hosts"] = ["eyeeh-data.titanhold.ca"]
+            (bad_dir / "eyeeh.json").write_text(json.dumps(bad_eyeeh), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "eyeeh-data.titanhold.ca must NOT be in compact_method_exempt_hosts"):
+                cze.compile_zone_entrypoints("titanhold.ca", bad_dir, backup)
+
+            bad_eyeeh["compact_method_exempt_hosts"] = []
+            bad_eyeeh["cache_rules"][0]["action_parameters"].pop("cache_key", None)
+            (bad_dir / "eyeeh.json").write_text(json.dumps(bad_eyeeh), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "query_string.exclude.all = true"):
+                cze.compile_zone_entrypoints("titanhold.ca", bad_dir, backup)
 
         cmds_11 = cze.format_cf_commands("titanhold.ca", Path("output"), "1.1")
         cmds_12 = cze.format_cf_commands("titanhold.ca", Path("output"), "1.2")
