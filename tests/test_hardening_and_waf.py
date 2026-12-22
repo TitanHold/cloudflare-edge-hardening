@@ -597,7 +597,7 @@ class TestApplyHardening(unittest.TestCase):
         self.assertEqual([r["ref"] for r in hdr_rules], ["ceh_hdr_1"])
         self.assertEqual(hdr_rules[0]["expression"], "true")
 
-        # Dedicated eyeeh.ca zone: 4-rule WAF (no ceh_waf_5), data.eyeeh.ca E4/E8 locks, ceh_cfg_1 only, ceh_hdr_1..2
+        # Dedicated eyeeh.ca zone: 5-rule WAF (ceh_waf_5 Canada-only), data.eyeeh.ca E4/E8 locks, geo rewrite, cache bypass, ceh_cfg_1 only, ceh_hdr_1..2
         eyeeh_backup = {
             "result": {
                 "rules": [
@@ -608,13 +608,21 @@ class TestApplyHardening(unittest.TestCase):
                         "action": "managed_challenge",
                         "enabled": True,
                         "expression": f"(ip.src.asnum in {{{' '.join(str(a) for a in synthetic_asns)}}} and not cf.client.bot)",
-                    }
+                    },
+                    {
+                        "id": "er5-old",
+                        "ref": "ceh_waf_5",
+                        "description": "Old stale rule 5 should be overridden by declarative extra_rules",
+                        "action": "block",
+                        "enabled": True,
+                        "expression": '(http.host eq "eyeeh.ca" and ip.src.country eq "ZZ")',
+                    },
                 ]
             }
         }
         eyeeh_compiled = cze.compile_zone_entrypoints("eyeeh.ca", ROOT_DIR / "zones" / "eyeeh.ca.d", eyeeh_backup)
         ewaf = eyeeh_compiled["http_request_firewall_custom"]
-        self.assertEqual(len(ewaf), 4)
+        self.assertEqual(len(ewaf), 5)
         er1 = ewaf[0]["expression"]
         self.assertLess(len(er1), cze.CEH_WAF_1_MAX_CHARS)
         self.assertIn('(http.host eq "data.eyeeh.ca" and not http.request.uri.path in {', er1)
@@ -624,12 +632,30 @@ class TestApplyHardening(unittest.TestCase):
         self.assertNotIn('"data.eyeeh.ca"', ewaf[1]["expression"])
         self.assertIn('"data.eyeeh.ca"', ewaf[2]["expression"])
         self.assertIn('"data.eyeeh.ca"', ewaf[3]["expression"])
+        self.assertEqual(ewaf[4]["ref"], "ceh_waf_5")
+        self.assertEqual(ewaf[4]["action"], "block")
+        self.assertIn('ip.src.country ne "CA"', ewaf[4]["expression"])
+        self.assertIn('"/region-unavailable/"', ewaf[4]["expression"])
+        self.assertIn('"/assets/css/eyeeh.css"', ewaf[4]["expression"])
+        self.assertIn('"/robots.txt"', ewaf[4]["expression"])
         self.assertEqual([r["ref"] for r in eyeeh_compiled["http_config_settings"]], ["ceh_cfg_1"])
+        self.assertEqual(
+            [r["ref"] for r in eyeeh_compiled["http_request_cache_settings"]],
+            ["ceh_cache_eyeeh_data", "ceh_cache_eyeeh_notice_bypass", "ceh_cache_eyeeh_pages"],
+        )
         eyeeh_cache = eyeeh_compiled["http_request_cache_settings"][0]["action_parameters"]
         self.assertTrue(eyeeh_cache["cache"])
         self.assertTrue(eyeeh_cache["cache_key"]["custom_key"]["query_string"]["exclude"]["all"])
         self.assertEqual(eyeeh_cache["edge_ttl"]["mode"], "respect_origin")
         self.assertEqual(eyeeh_cache["browser_ttl"]["mode"], "respect_origin")
+        self.assertFalse(eyeeh_compiled["http_request_cache_settings"][1]["action_parameters"]["cache"])
+        self.assertIn('ip.src.country eq "CA"', eyeeh_compiled["http_request_cache_settings"][2]["expression"])
+        erw_rules = eyeeh_compiled["http_request_transform"]
+        self.assertEqual([r["ref"] for r in erw_rules], ["ceh_rw_eyeeh_strip_qs", "ceh_rw_eyeeh_geo_notice"])
+        self.assertEqual(erw_rules[1]["action_parameters"]["uri"]["path"]["value"], "/region-unavailable/")
+        self.assertEqual(erw_rules[1]["action_parameters"]["uri"]["query"]["value"], "")
+        self.assertIn('not lower(http.request.uri.path) contains "/."', erw_rules[1]["expression"])
+        self.assertIn('not starts_with(http.request.uri.path, "/assets/")', erw_rules[1]["expression"])
         ehdr_rules = eyeeh_compiled["http_response_headers_transform"]
         self.assertEqual([r["ref"] for r in ehdr_rules], ["ceh_hdr_1", "ceh_hdr_2"])
         self.assertEqual(ehdr_rules[1]["expression"], '(http.host eq "data.eyeeh.ca")')

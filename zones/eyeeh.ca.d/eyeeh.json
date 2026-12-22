@@ -55,6 +55,15 @@
         "/badges/cra.svg"
       ],
       "rules": [1]
+    },
+    {
+      "host": "eyeeh.ca",
+      "rules": [2, 3, 4],
+      "paths": [
+        "/region-unavailable/",
+        "/assets/css/eyeeh.css",
+        "/favicon.svg"
+      ]
     }
   ],
   "bic_exempt_endpoints": [],
@@ -79,9 +88,19 @@
       }
     },
     {
+      "ref": "ceh_cache_eyeeh_notice_bypass",
+      "description": "Bypass edge cache on regional unavailability notice and non-CA rewritten pages",
+      "expression": "(http.host eq \"eyeeh.ca\" and http.request.uri.path eq \"/region-unavailable/\")",
+      "action": "set_cache_settings",
+      "enabled": true,
+      "action_parameters": {
+        "cache": false
+      }
+    },
+    {
       "ref": "ceh_cache_eyeeh_pages",
-      "description": "Cache eyeeh.ca HTML and discovery assets respecting origin RFC 9111 Cache-Control",
-      "expression": "(http.host eq \"eyeeh.ca\" and not starts_with(http.request.uri.path, \"/cdn-cgi/\"))",
+      "description": "Cache eyeeh.ca HTML and discovery assets for Canada and verified bots respecting origin RFC 9111 Cache-Control",
+      "expression": "(http.host eq \"eyeeh.ca\" and http.request.uri.path ne \"/region-unavailable/\" and (ip.src.country eq \"CA\" or cf.client.bot or http.request.uri.path in {\"/assets/css/eyeeh.css\" \"/favicon.svg\" \"/robots.txt\" \"/sitemap.xml\" \"/llms.txt\" \"/.well-known/security.txt\" \"/.well-known/mta-sts.txt\"}) and not starts_with(http.request.uri.path, \"/cdn-cgi/\"))",
       "action": "set_cache_settings",
       "enabled": true,
       "action_parameters": {
@@ -103,6 +122,28 @@
           "query": { "value": "" }
         }
       }
+    },
+    {
+      "ref": "ceh_rw_eyeeh_geo_notice",
+      "description": "Rewrite clean non-Canadian page requests on eyeeh.ca to static regional notice",
+      "expression": "(http.host eq \"eyeeh.ca\" and ip.src.country ne \"CA\" and not cf.client.bot and http.request.method in {\"GET\" \"HEAD\"} and not http.request.uri.path in {\"/region-unavailable/\" \"/favicon.svg\" \"/robots.txt\" \"/sitemap.xml\" \"/llms.txt\" \"/.well-known/security.txt\" \"/.well-known/mta-sts.txt\"} and not starts_with(http.request.uri.path, \"/assets/\") and not starts_with(http.request.uri.path, \"/cdn-cgi/\") and not lower(http.request.uri.path) contains \"/.\" and not lower(http.request.uri.path) contains \"..\" and not lower(http.request.uri.path) contains \"wp-\" and not lower(http.request.uri.path) contains \"xmlrpc\" and not lower(http.request.uri.path) contains \"wlwmanifest\" and not lower(http.request.uri.path) contains \"/scripts/\" and not lower(http.request.uri.path) contains \".php\" and not lower(http.request.uri.path) contains \".asp\" and not lower(http.request.uri.path) contains \".jsp\" and not lower(http.request.uri.path) contains \".cgi\" and not lower(http.request.uri.path) contains \".sql\" and not lower(http.request.uri.path) contains \".bak\" and not lower(http.request.uri.query) contains \"script\" and not lower(http.request.uri.query) contains \"union\" and not lower(http.request.uri.query) contains \"..\" and not lower(http.user_agent) contains \"sqlmap\" and not lower(http.user_agent) contains \"nikto\" and not lower(http.user_agent) contains \"nuclei\")",
+      "action": "rewrite",
+      "enabled": true,
+      "action_parameters": {
+        "uri": {
+          "path": { "value": "/region-unavailable/" },
+          "query": { "value": "" }
+        }
+      }
+    }
+  ],
+  "extra_rules": [
+    {
+      "ref": "ceh_waf_5",
+      "description": "Block Non-Canadian Traffic (Exempting Regional Notice, CSS & Discovery)",
+      "action": "block",
+      "enabled": true,
+      "expression": "(ip.src.country ne \"CA\" and not cf.client.bot and not (http.host eq \"eyeeh.ca\" and (http.request.uri.path in {\"/region-unavailable/\" \"/assets/css/eyeeh.css\" \"/favicon.svg\" \"/robots.txt\" \"/sitemap.xml\" \"/llms.txt\" \"/.well-known/security.txt\" \"/.well-known/mta-sts.txt\"} or starts_with(http.request.uri.path, \"/cdn-cgi/\"))))"
     }
   ],
   "response_headers_rules": [
