@@ -51,6 +51,7 @@ def load_zone_fragments(fragments_dir: Path) -> dict:
         "exempt_paths": [],
         "extra_blocked_prefixes": [],
         "endpoint_exceptions": [],
+        "extra_rules": [],
         "bic_exempt_endpoints": [],
         "cache_rules": [],
         "request_transform_rules": [],
@@ -65,6 +66,7 @@ def load_zone_fragments(fragments_dir: Path) -> dict:
     )
     list_keys = (
         "endpoint_exceptions",
+        "extra_rules",
         "bic_exempt_endpoints",
         "cache_rules",
         "request_transform_rules",
@@ -172,12 +174,17 @@ def compile_zone_entrypoints(
     allow_drop_refs: set[str] | None = None,
 ) -> dict[str, list[dict]]:
     frag = load_zone_fragments(fragments_dir)
+    frag_extra_rules = [dict(r) for r in (frag.get("extra_rules") or [])]
     extra_rules: list[dict] = []
-    try:
-        waf5 = extract_live_rule_by_ref(live_waf_backup, "ceh_waf_5")
-        extra_rules.append(waf5)
-    except ValueError:
-        waf5 = None
+    waf5: dict | None = None
+    if frag_extra_rules:
+        extra_rules.extend(frag_extra_rules)
+    else:
+        try:
+            waf5 = extract_live_rule_by_ref(live_waf_backup, "ceh_waf_5")
+            extra_rules.append(waf5)
+        except ValueError:
+            waf5 = None
     skip_hosts = list(dict.fromkeys([*(base_skip_hosts or []), *frag["skip_hosts"]]))
     enforce_rule2_hosts = list(dict.fromkeys(frag["enforce_rule2_hosts"]))
     exempt_paths = list(dict.fromkeys(frag["exempt_paths"]))
@@ -233,10 +240,16 @@ def compile_zone_entrypoints(
     waf_rules = sc.tag_managed_rules(bundle["zones"][zone_name], "waf")
 
     # Fail-closed WAF invariants
-    expected_waf_count = 5 if waf5 is not None else 4
-    if len(waf_rules) != expected_waf_count:
-        raise ValueError(f"expected exactly {expected_waf_count} WAF rules for {zone_name}, got {len(waf_rules)}")
-    if waf5 is not None:
+    expected_waf_count = 4 + len(extra_rules)
+    if len(waf_rules) != expected_waf_count or len(waf_rules) > 5:
+        raise ValueError(f"expected {expected_waf_count} (<=5) WAF rules for {zone_name}, got {len(waf_rules)}")
+    if frag_extra_rules:
+        for idx, expected_rule in enumerate(frag_extra_rules):
+            compiled_rule = waf_rules[4 + idx]
+            expected_ref = expected_rule.get("ref") or f"ceh_waf_{5 + idx}"
+            if compiled_rule.get("ref") != expected_ref or compiled_rule["expression"] != expected_rule["expression"]:
+                raise ValueError(f"{expected_ref} declarative rule mismatch")
+    elif waf5 is not None:
         if waf_rules[4].get("ref") != "ceh_waf_5" or waf_rules[4]["expression"] != waf5["expression"]:
             raise ValueError("ceh_waf_5 byte-equality assertion failed")
     for r in waf_rules:
@@ -286,6 +299,13 @@ def compile_zone_entrypoints(
         "http_request_transform": frag["request_transform_rules"],
         "http_response_headers_transform": hdr_rules,
     }
+    for phase_name, rules_list in compiled.items():
+        for r in rules_list:
+            expr = r.get("expression") or ""
+            if len(expr) >= CF_EXPR_MAX_CHARS:
+                raise ValueError(
+                    f"rule {r.get('ref')} in {phase_name} exceeds {CF_EXPR_MAX_CHARS} chars ({len(expr)})"
+                )
 
     backups_to_check = dict(live_phase_backups or {})
     backups_to_check.setdefault("http_request_firewall_custom", live_waf_backup)
