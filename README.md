@@ -46,7 +46,7 @@ Exit codes: `0` all `PASS`, `1` any `FAIL`, `2` no `FAIL` but at least one `CHAL
 
 ### 4. WAF & Slip-Through Traffic Pattern Analyzer (`scripts/analyze_traffic.py`)
 Read-only, PII-free (zero `clientIP` queries) Cloudflare Free-plan GraphQL traffic analyzer that correlates paginated `firewallEventsAdaptive`, `httpRequests1hGroups`, account `rumPageloadEventsAdaptiveGroups`, and `accessLoginRequestsAdaptiveGroups` to surface:
-- **Blocked & Challenged Patterns:** Top offender ASNs (cross-checked against `output/waf_rules.json` Rule 3 ASN coverage), challenge solves/bypasses, hourly bursts (`>3x` median), suspicious/scanner UAs, discovery-path false positives, and **Rule 1 escalation gaps** (exploit paths only getting `managed_challenge` instead of `block`).
+- **Blocked & Challenged Patterns:** Top offender ASNs (cross-checked against `output/waf_rules_bundle.json` Rule 3 ASN coverage), challenge solves/bypasses, hourly bursts (`>3x` median), suspicious/scanner UAs, discovery-path false positives, and **Rule 1 escalation gaps** (exploit paths only getting `managed_challenge` instead of `block`).
 - **Slip-Through Traffic Patterns:** Origin `404`/`429`/`522` leakage, low static cache-hit ratios, per-country HTTP-vs-FW gaps, non-content utility-host (`mta-sts.*`) HTML/RUM pollution, and headless/bot RUM pageloads.
 
 ```bash

@@ -23,6 +23,7 @@ from sync_cloudflare import (  # noqa: E402
     CloudflareAPIError,
     CloudflareClient,
     UnmanagedRulesError,
+    find_dropped_managed_refs,
     find_unmanaged_rules,
     guard_entrypoint_put,
     tag_managed_rules,
@@ -516,11 +517,20 @@ def _check_live_unmanaged_hardening(
             existing = client.get_phase_entrypoint(f"/zones/{zid}", phase)
             legacy = _legacy_zone_phase_descriptions(z, phase)
             unmanaged = find_unmanaged_rules(existing, desired, legacy_descriptions=legacy)
+            dropped_refs = find_dropped_managed_refs(existing, desired)
             if unmanaged:
-                findings[f"{zname}:{phase}"] = unmanaged
                 print(f"  [UNMANAGED] {zname} ({phase}): {len(unmanaged)} rule(s):")
                 for r in unmanaged:
                     print(f"    - id={r.get('id')} action={r.get('action')} description={r.get('description')!r}")
+            if dropped_refs:
+                print(
+                    f"  [DROPPED REF] {zname} ({phase}): "
+                    f"live managed ceh_ ref(s) missing from desired payload: {', '.join(dropped_refs)}"
+                )
+            if unmanaged or dropped_refs:
+                findings[f"{zname}:{phase}"] = list(unmanaged) + [
+                    {"ref": ref, "dropped": True} for ref in dropped_refs
+                ]
     if br_cfg and br_cfg.get("redirects"):
         br_rules = tag_managed_rules(
             [{"description": br_cfg.get("rule_description", "Redirect *.pages.dev mirrors to custom domains")}],
@@ -528,11 +538,20 @@ def _check_live_unmanaged_hardening(
         )
         existing_br = client.get_phase_entrypoint(f"/accounts/{account_id}", "http_request_redirect")
         unmanaged_br = find_unmanaged_rules(existing_br, br_rules)
+        dropped_br = find_dropped_managed_refs(existing_br, br_rules)
         if unmanaged_br:
-            findings["account:http_request_redirect"] = unmanaged_br
             print(f"  [UNMANAGED] account Bulk Redirects (http_request_redirect): {len(unmanaged_br)} rule(s):")
             for r in unmanaged_br:
                 print(f"    - id={r.get('id')} action={r.get('action')} description={r.get('description')!r}")
+        if dropped_br:
+            print(
+                "  [DROPPED REF] account Bulk Redirects (http_request_redirect): "
+                f"live managed ceh_ ref(s) missing from desired payload: {', '.join(dropped_br)}"
+            )
+        if unmanaged_br or dropped_br:
+            findings["account:http_request_redirect"] = list(unmanaged_br) + [
+                {"ref": ref, "dropped": True} for ref in dropped_br
+            ]
     return findings
 
 

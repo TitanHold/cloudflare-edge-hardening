@@ -20,6 +20,7 @@ from sync_cloudflare import (  # noqa: E402
     DEFAULT_BASE_URL,
     CloudflareClient,
     UnmanagedRulesError,
+    find_dropped_managed_refs,
     find_unmanaged_rules,
     guard_entrypoint_put,
     tag_managed_rules,
@@ -123,16 +124,24 @@ def sync_waf_rules(
                 if zname not in zone_id_map:
                     raise RuntimeError(f"Zone {zname!r} not found in account {resolved_account}")
                 existing = client.get_phase_entrypoint(f"/zones/{zone_id_map[zname]}", WAF_PHASE)
-                unmanaged = find_unmanaged_rules(existing, tag_managed_rules(rules, "waf"))
+                managed_rules = tag_managed_rules(rules, "waf")
+                unmanaged = find_unmanaged_rules(existing, managed_rules)
+                dropped_refs = find_dropped_managed_refs(existing, managed_rules)
                 if unmanaged:
-                    findings.append(zname)
                     print(f"  [UNMANAGED] {zname} ({WAF_PHASE}): {len(unmanaged)} rule(s):")
                     for r in unmanaged:
                         print(f"    - id={r.get('id')} action={r.get('action')} description={r.get('description')!r}")
+                if dropped_refs:
+                    print(
+                        f"  [DROPPED REF] {zname} ({WAF_PHASE}): "
+                        f"live managed ceh_ ref(s) missing from desired payload: {', '.join(dropped_refs)}"
+                    )
+                if unmanaged or dropped_refs:
+                    findings.append(zname)
             if findings and not force:
-                raise UnmanagedRulesError(f"Live WAF preflight found unmanaged rules in zone(s): {', '.join(findings)}")
+                raise UnmanagedRulesError(f"Live WAF preflight found unmanaged/dropped rules in zone(s): {', '.join(findings)}")
             if findings:
-                print(f"  Live WAF preflight WARNING (--force): {len(findings)} zone(s) have unmanaged custom WAF rules.")
+                print(f"  Live WAF preflight WARNING (--force): {len(findings)} zone(s) have unmanaged or dropped custom WAF rules.")
             else:
                 print("  Live WAF preflight OK: 0 unmanaged custom WAF rules.")
         return {z: rules for z, (_, rules) in resolved_rules.items()}

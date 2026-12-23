@@ -346,6 +346,8 @@ class TestAnalyzeTraffic(unittest.TestCase):
         )
         self.assertIn("RATE_LIMIT_FLOOD_SLIPTHROUGH", md)
         self.assertIn("mta-sts.*", md)
+        self.assertIn("Strict-Host Non-CA/US RUM Loads", md)
+        self.assertIn("example.com/", md)
 
     def test_extract_asns_from_waf_bundle_and_pagination(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -446,6 +448,29 @@ class TestAnalyzeTraffic(unittest.TestCase):
         self.assertEqual(rc2, 0)
         self.assertEqual(seen_strict_hosts[0], set())
         self.assertEqual(seen_strict_hosts[1], {"app.example.com", "portal.example.com"})
+
+    def test_missing_config_file_returns_error_and_default_waf_bundle_name(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            missing_cfg = Path(td) / "does-not-exist.json"
+            with patch.dict("os.environ", {"CLOUDFLARE_API_TOKEN": "tok"}, clear=True):
+                rc = at.main(["--config", str(missing_cfg), "--no-rum", "--no-access"])
+            self.assertEqual(rc, 1)
+
+        seen_bundle_paths: list[Path] = []
+
+        def fake_extract(path: Path) -> set[int]:
+            seen_bundle_paths.append(path)
+            return set()
+
+        with (
+            patch.dict("os.environ", {"CLOUDFLARE_API_TOKEN": "tok"}, clear=True),
+            patch.object(at, "fetch_paginated_firewall_events", return_value=([], False)),
+            patch.object(at, "fetch_http_1h_groups", return_value=[]),
+            patch.object(at, "extract_asns_from_waf_bundle", side_effect=fake_extract),
+        ):
+            rc = at.main(["--zone", "oss.example.com:z1", "--no-rum", "--no-access", "--json"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(seen_bundle_paths[0].name, "waf_rules_bundle.json")
 
 
 if __name__ == "__main__":
