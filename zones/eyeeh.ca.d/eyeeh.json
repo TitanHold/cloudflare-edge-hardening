@@ -1,6 +1,6 @@
 {
   "service": "eyeeh",
-  "compact_method_exempt_hosts": [],
+  "compact_method_exempt_hosts": ["intake.eyeeh.ca"],
   "skip_hosts": ["data.eyeeh.ca"],
   "enforce_rule2_hosts": ["data.eyeeh.ca"],
   "exempt_paths": [],
@@ -140,10 +140,10 @@
   "extra_rules": [
     {
       "ref": "ceh_waf_5",
-      "description": "Block Non-Canadian Traffic (Exempting Regional Notice, CSS & Discovery)",
+      "description": "Block Non-Canadian Traffic & Non-Allowlisted intake.eyeeh.ca Paths",
       "action": "block",
       "enabled": true,
-      "expression": "(ip.src.country ne \"CA\" and not cf.client.bot and not (http.host eq \"eyeeh.ca\" and (http.request.uri.path in {\"/region-unavailable/\" \"/assets/css/eyeeh.css\" \"/favicon.svg\" \"/robots.txt\" \"/sitemap.xml\" \"/llms.txt\" \"/.well-known/security.txt\" \"/.well-known/mta-sts.txt\"} or starts_with(http.request.uri.path, \"/cdn-cgi/\"))))"
+      "expression": "((ip.src.country ne \"CA\" and not cf.client.bot and not (http.host eq \"eyeeh.ca\" and (http.request.uri.path in {\"/region-unavailable/\" \"/assets/css/eyeeh.css\" \"/favicon.svg\" \"/robots.txt\" \"/sitemap.xml\" \"/llms.txt\" \"/.well-known/security.txt\" \"/.well-known/mta-sts.txt\"} or starts_with(http.request.uri.path, \"/cdn-cgi/\")))) or (http.host eq \"intake.eyeeh.ca\" and not (http.request.uri.path in {\"/\" \"/v1\" \"/health\" \"/v1/schema\" \"/v1/challenge\" \"/v1/tips\" \"/mcp\" \"/v1/admin/stats\" \"/v1/admin/tips\"} or starts_with(http.request.uri.path, \"/v1/tips/\") or starts_with(http.request.uri.path, \"/v1/admin/tips/\"))))"
     }
   ],
   "response_headers_rules": [
@@ -159,6 +159,22 @@
           "Access-Control-Allow-Origin": { "operation": "set", "value": "*" },
           "X-Content-Type-Options": { "operation": "set", "value": "nosniff" },
           "Content-Security-Policy": { "operation": "set", "value": "default-src 'none'; sandbox" },
+          "Referrer-Policy": { "operation": "set", "value": "no-referrer" }
+        }
+      }
+    },
+    {
+      "ref": "ceh_hdr_4",
+      "description": "Set cross-origin and strict security headers on intake.eyeeh.ca",
+      "expression": "(http.host eq \"intake.eyeeh.ca\")",
+      "action": "rewrite",
+      "enabled": true,
+      "action_parameters": {
+        "headers": {
+          "Cross-Origin-Resource-Policy": { "operation": "set", "value": "cross-origin" },
+          "X-Content-Type-Options": { "operation": "set", "value": "nosniff" },
+          "X-Frame-Options": { "operation": "set", "value": "DENY" },
+          "Content-Security-Policy": { "operation": "set", "value": "default-src 'none'; frame-ancestors 'none'" },
           "Referrer-Policy": { "operation": "set", "value": "no-referrer" }
         }
       }

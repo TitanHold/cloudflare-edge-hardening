@@ -707,8 +707,9 @@ class TestApplyHardening(unittest.TestCase):
         self.assertIn('not lower(http.request.uri.path) contains "/."', erw_rules[1]["expression"])
         self.assertIn('not starts_with(http.request.uri.path, "/assets/")', erw_rules[1]["expression"])
         ehdr_rules = eyeeh_compiled["http_response_headers_transform"]
-        self.assertEqual([r["ref"] for r in ehdr_rules], ["ceh_hdr_1", "ceh_hdr_2"])
+        self.assertEqual([r["ref"] for r in ehdr_rules], ["ceh_hdr_1", "ceh_hdr_2", "ceh_hdr_4"])
         self.assertEqual(ehdr_rules[1]["expression"], '(http.host eq "data.eyeeh.ca")')
+        self.assertEqual(ehdr_rules[2]["expression"], '(http.host eq "intake.eyeeh.ca")')
 
         cmds_11 = cze.format_cf_commands("titanhold.ca", Path("output"), "1.1")
         cmds_12 = cze.format_cf_commands("titanhold.ca", Path("output"), "1.2")
