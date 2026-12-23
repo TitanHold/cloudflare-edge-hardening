@@ -174,7 +174,7 @@ def parse_env_file(path: Path) -> dict[str, str]:
 
 
 def extract_asns_from_waf_bundle(bundle_path: Path) -> set[int]:
-    """Extracts inline Rule 3 ASN numbers from a generated `output/waf_rules.json` bundle."""
+    """Extracts inline Rule 3 ASN numbers from a generated `output/waf_rules_bundle.json` bundle."""
     if not bundle_path.is_file():
         return set()
     try:
@@ -895,6 +895,12 @@ def render_markdown_report(report: dict) -> str:
                 for r in rum["suspicious_path_rows"][:8]
             )
             lines.append(f"- **Suspicious / Non-Canonical RUM Paths:** {sp}")
+        if rum.get("strict_geo_slip_rows"):
+            sg = ", ".join(
+                f"`{r['host']}{r['path']}` ({r['country']}/{r['browser']} ×{r['visits']})"
+                for r in rum["strict_geo_slip_rows"][:8]
+            )
+            lines.append(f"- **Strict-Host Non-CA/US RUM Loads:** {sg}")
         lines.append("")
 
     acc = report.get("access_failures")
@@ -943,7 +949,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--config", type=Path, help="Optional cloudflare-edge-hardening config.json")
     parser.add_argument("--env-file", type=Path, help="Optional .env file containing CLOUDFLARE_API_TOKEN & CLOUDFLARE_ACCOUNT_ID")
-    parser.add_argument("--waf-bundle", type=Path, default=Path("output/waf_rules.json"), help="Optional waf_rules.json to cross-check Rule 3 ASN coverage")
+    parser.add_argument(
+        "--waf-bundle",
+        type=Path,
+        default=Path(__file__).resolve().parent.parent / "output" / "waf_rules_bundle.json",
+        help="Optional waf_rules_bundle.json to cross-check Rule 3 ASN coverage",
+    )
     parser.add_argument("--zone", action="append", default=[], help="Explicit zone spec: name:zone_id[:strict|open_source] (repeatable)")
     parser.add_argument("--strict-host", action="append", default=[], help="Hostname expected to enforce strict CA/US geo-blocking in RUM audit (repeatable)")
     parser.add_argument("--hours", type=int, default=72, help="Lookback window in hours (default: 72, max: 720)")
@@ -962,7 +973,10 @@ def main(argv: list[str] | None = None) -> int:
     account_id = os.environ.get("CLOUDFLARE_ACCOUNT_ID") or env_map.get("CLOUDFLARE_ACCOUNT_ID") or env_map.get("CF_ACCOUNT_ID")
     token = os.environ.get("CLOUDFLARE_API_TOKEN") or env_map.get("CLOUDFLARE_API_TOKEN") or env_map.get("CF_ANALYTICS_READ_TOKEN")
 
-    if args.config and args.config.is_file():
+    if args.config:
+        if not args.config.is_file():
+            print(f"Error: config file not found: {args.config}", file=sys.stderr)
+            return 1
         cfg_zones, cfg_acct, cfg_tok, cfg_strict = load_zones_from_config(args.config)
         zones.extend(cfg_zones)
         strict_hosts.update(cfg_strict)

@@ -314,9 +314,15 @@ def compile_zone_entrypoints(
     return compiled
 
 
-def format_cf_commands(zone_name: str, out_dir: Path, cf_version: str) -> list[str]:
+def format_cf_commands(
+    zone_name: str,
+    out_dir: Path,
+    cf_version: str,
+    phases: list[str] | tuple[str, ...] | None = None,
+) -> list[str]:
     cmds: list[str] = []
-    for phase in COMPILED_PHASES:
+    target_phases = COMPILED_PHASES if phases is None else phases
+    for phase in target_phases:
         fp = (out_dir / f"{zone_name}-{phase}.json").as_posix()
         if cf_version == "1.1":
             cmds.append(f'cf rulesets entrypoint replace {phase} --zone {zone_name} --validate-only --body "$(cat {fp})"')
@@ -354,11 +360,13 @@ def main(argv: list[str] | None = None) -> int:
         allow_drop_refs=set(args.allow_drop_refs),
     )
     args.out_dir.mkdir(parents=True, exist_ok=True)
+    written_phases: list[str] = []
     for phase, rules in compiled.items():
         if not rules:
             continue
         dest = args.out_dir / f"{args.zone}-{phase}.json"
         dest.write_bytes((json.dumps({"rules": rules}, indent=2) + "\n").encode("utf-8"))
+        written_phases.append(phase)
 
     r1_len = len(compiled["http_request_firewall_custom"][0]["expression"])
     r3_expr = compiled["http_request_firewall_custom"][2]["expression"]
@@ -369,7 +377,7 @@ def main(argv: list[str] | None = None) -> int:
         f"ceh_waf_3={len(r3_expr)} chars ({r3_asns} ASNs), "
         f"ref-superset verified={len(checked)} phase(s)"
     )
-    for cmd in format_cf_commands(args.zone, args.out_dir, args.cf_cli_version):
+    for cmd in format_cf_commands(args.zone, args.out_dir, args.cf_cli_version, phases=written_phases):
         print(cmd)
     return 0
 

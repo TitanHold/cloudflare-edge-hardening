@@ -716,6 +716,39 @@ class TestApplyHardening(unittest.TestCase):
         self.assertTrue(cmds_11[0].startswith("cf rulesets entrypoint replace http_request_firewall_custom --zone titanhold.ca --validate-only"))
         self.assertTrue(cmds_12[0].startswith("cf rulesets entrypoint replace --zone-name titanhold.ca --phase http_request_firewall_custom --validate-only"))
 
+        # CLI main() must only emit cf apply commands for phases actually written to disk
+        import contextlib
+        import io
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            backup_path = td_path / "backup.json"
+            backup_path.write_text(json.dumps(backup), encoding="utf-8")
+            out_path = td_path / "out"
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = cze.main(
+                    [
+                        "--zone",
+                        "titanhold.ca",
+                        "--fragments-dir",
+                        str(frags_dir),
+                        "--live-backup",
+                        str(backup_path),
+                        "--out-dir",
+                        str(out_path),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            stdout = buf.getvalue()
+            self.assertIn("titanhold.ca-http_request_firewall_custom.json", stdout)
+            self.assertIn("titanhold.ca-http_config_settings.json", stdout)
+            self.assertIn("titanhold.ca-http_response_headers_transform.json", stdout)
+            self.assertNotIn("titanhold.ca-http_request_cache_settings.json", stdout)
+            self.assertNotIn("titanhold.ca-http_request_transform.json", stdout)
+            self.assertFalse((out_path / "titanhold.ca-http_request_cache_settings.json").exists())
+            self.assertFalse((out_path / "titanhold.ca-http_request_transform.json").exists())
+
     def test_compiler_and_bic_fail_closed_guards(self) -> None:
         import compile_zone_entrypoints as cze
 

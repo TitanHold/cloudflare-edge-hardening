@@ -612,6 +612,81 @@ class TestWave3Hardening(MockServerCase):
                 zone_waf_configs={"bad.example": {"allowed_countries": ["CAN"]}},
             )
 
+    def test_waf_bundle_rejects_invalid_list_name_injection(self) -> None:
+        for bad_name in ("us_ca or true", "Bad-List", "", "a" * 51):
+            with self.assertRaises(ValueError, msg=f"expected rejection for {bad_name!r}"):
+                bb.build_waf_rules_bundle(
+                    waf_blocked_asns=[64512],
+                    list_name=bad_name,
+                    generated_utc="2026-12-23 00:00:00 UTC",
+                    asndrop_count=0,
+                    hosting_count=1,
+                )
+
+    def test_preflight_and_check_live_block_dropped_managed_refs_before_mutations(self) -> None:
+        # Zone 2 has live ceh_cfg_1 + ceh_cfg_2; config only generates ceh_cfg_1.
+        # Preflight must reject BEFORE mutating Zone 1 settings.
+        self.state.entrypoints["/zones/zone_app_002|http_config_settings"] = {
+            "id": "rs_cfg_app",
+            "rules": [
+                {"id": "c1", "ref": "ceh_cfg_1", "action": "set_config", "description": "Disable auto-RUM zone-wide"},
+                {"id": "c2", "ref": "ceh_cfg_2", "action": "set_config", "description": "Disable BIC on API"},
+            ],
+        }
+        cfg = {
+            "zones": [
+                {"name": "example.com", "settings": {"ssl": "strict"}},
+                {"name": "app.example.com", "rum_config_rule": {"disable_rum_all": True}},
+            ]
+        }
+        with self.assertRaises(sc.UnmanagedRulesError) as ctx:
+            ah.apply_hardening_config(cfg, account_id=ACCOUNT, token=TOKEN, base_url=self.base_url)
+        self.assertIn("app.example.com:http_config_settings", str(ctx.exception))
+        self.assertTrue(all(c[0] == "GET" for c in self.state.calls), self.state.calls)
+
+        self.state.calls.clear()
+        with self.assertRaises(sc.UnmanagedRulesError):
+            ah.apply_hardening_config(
+                cfg, account_id=ACCOUNT, token=TOKEN, dry_run=True, check_live=True, base_url=self.base_url
+            )
+        self.assertTrue(all(c[0] == "GET" for c in self.state.calls), self.state.calls)
+
+        # sync_waf_rules --check-live must also catch dropped live ceh_waf_5
+        self.state.entrypoints["/zones/zone_example_001|http_request_firewall_custom"] = {
+            "id": "rs_waf_1",
+            "rules": [
+                {"id": f"w{i}", "ref": f"ceh_waf_{i}", "action": "block", "description": f"R{i}"}
+                for i in range(1, 6)
+            ],
+        }
+        with tempfile.TemporaryDirectory() as td:
+            bundle_path = Path(td) / "waf_rules_bundle.json"
+            bundle_path.write_text(
+                json.dumps(
+                    {
+                        "zones": {
+                            "default": [
+                                {"action": "block", "expression": "true", "description": f"R{i}"}
+                                for i in range(1, 5)
+                            ]
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            self.state.calls.clear()
+            with self.assertRaises(sc.UnmanagedRulesError):
+                swr.sync_waf_rules(
+                    bundle_path=bundle_path,
+                    zone_names=["example.com"],
+                    account_id=ACCOUNT,
+                    token=TOKEN,
+                    dry_run=True,
+                    check_live=True,
+                    base_url=self.base_url,
+                )
+            self.assertTrue(all(c[0] == "GET" for c in self.state.calls), self.state.calls)
+
 
 if __name__ == "__main__":
     unittest.main()

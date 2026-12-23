@@ -434,7 +434,17 @@ _WF_HOST_RE = re.compile(
     r"^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*$"
 )
 _WF_CTYPE_RE = re.compile(r"^[A-Za-z0-9!#$&^_.+-]+/[A-Za-z0-9!#$&^_.+-]+$")
+_WF_LIST_NAME_RE = re.compile(r"^[a-z0-9_]{1,50}$")
 RULE3_MAX_CHARS = 4096 - 150  # 3,946 chars (guarantees >= 150-char headroom below Cloudflare's 4,096 cap)
+
+
+def _validate_wf_list_name(list_name: str) -> str:
+    name = list_name.strip()
+    if not _WF_LIST_NAME_RE.match(name):
+        raise ValueError(
+            f"Invalid Cloudflare list name: {list_name!r} (expected ^[a-z0-9_]{{1,50}}$)"
+        )
+    return name
 
 
 def _validate_wf_path(path: str, label: str) -> str:
@@ -659,6 +669,7 @@ def build_waf_rules_bundle(
     zone_waf_configs: dict[str, dict] | None = None,
     _enforce_limit: bool = True,
 ) -> dict:
+    list_name = _validate_wf_list_name(list_name)
     asns_expr = " ".join(str(a) for a in sorted(waf_blocked_asns))
     default_discovery_paths = [
         "/robots.txt",
@@ -987,6 +998,7 @@ def build_blocklist(
 ) -> dict[str, object]:
     if not (1 <= max_items < 10000):
         raise ValueError(f"--max-items must be in 1..9999 (Cloudflare non-Enterprise quota), got {max_items}")
+    list_name = _validate_wf_list_name(list_name)
 
     t0 = time.time()
     out_dir.mkdir(parents=True, exist_ok=True)
