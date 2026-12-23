@@ -32,7 +32,7 @@ Probes live endpoints after deployment to verify HTTP status codes, security hea
 **Lightweight post-deploy probe (`--probe`):** a read-only `GET` per host that returns one verdict per URL and an automation-friendly exit code. It never changes Cloudflare state and never rolls anything back; a failure is reported for a human to act on.
 
 ```bash
-python scripts/verify_live.py --probe --url paolucci.ca --url farm.paolucci.ca [--json] [--no-csp]
+python scripts/verify_live.py --probe --url example.com --url app.example.com [--json] [--no-csp]
 python scripts/verify_live.py --probe --config config.json   # probes every zone in the config
 ```
 
