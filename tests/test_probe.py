@@ -57,7 +57,7 @@ class ClassifyProbeTests(unittest.TestCase):
 
 class ProbeDomainsTests(unittest.TestCase):
     def test_normalize_url(self) -> None:
-        self.assertEqual(vl.normalize_probe_url("farm.paolucci.ca"), "https://farm.paolucci.ca/")
+        self.assertEqual(vl.normalize_probe_url("app.example.com"), "https://app.example.com/")
         self.assertEqual(vl.normalize_probe_url("https://x.example/"), "https://x.example/")
 
     def test_probe_domains_is_read_only_get(self) -> None:

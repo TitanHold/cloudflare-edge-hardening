@@ -388,21 +388,21 @@ class TestApplyHardening(unittest.TestCase):
             "/mcp",
         ]
         zone_cfg = {
-            "titanhold.ca": {
+            "example.com": {
                 "profile": "open_source",
                 "allow_zaraz_post": False,
-                "skip_hosts": ["agy-ssh.titanhold.ca", "intake.titanhold.ca", "mcp-gemini.titanhold.ca", "mcp-eng.titanhold.ca"],
+                "skip_hosts": ["ssh.example.com", "intake.example.com", "mcp-gateway.example.com", "mcp-internal.example.com"],
                 "exempt_paths": ["/.well-known/mta-sts.txt", "/.well-known/agent-intake.json"],
                 "endpoint_exceptions": [
                     {
-                        "host": "intake.titanhold.ca",
+                        "host": "intake.example.com",
                         "post_paths": ["/v1/reports", "/mcp"],
                         "patch_prefixes": ["/v1/admin/reports/"],
                         "allow_options": True,
                         "rules": [1],
                     },
                     {
-                        "host": "ops.titanhold.ca",
+                        "host": "ops.example.com",
                         "paths": ["/webhooks/github", "/mcp", "/intake/analyze", "/analytics/export", "/healthz"],
                         "post_paths": ["/webhooks/github", "/mcp", "/intake/analyze"],
                         "post_content_types": ["application/json"],
@@ -410,14 +410,14 @@ class TestApplyHardening(unittest.TestCase):
                         "rules": [1, 2, 3, 4],
                     },
                     {
-                        "host": "mcp-gemini.titanhold.ca",
+                        "host": "mcp-gateway.example.com",
                         "post_paths": ["/oauth/token", "/oauth/revoke", "/mcp"],
                         "delete_paths": ["/mcp"],
                         "allowed_paths_only": mcp_gemini_paths,
                         "rules": [1],
                     },
                     {
-                        "host": "mcp-eng.titanhold.ca",
+                        "host": "mcp-internal.example.com",
                         "allow_methods": ["POST", "DELETE", "OPTIONS"],
                         "rules": [1],
                     },
@@ -425,10 +425,10 @@ class TestApplyHardening(unittest.TestCase):
                 "extra_rules": [
                     {
                         "ref": "ceh_waf_5",
-                        "description": "Restrict agy-ssh, mcp-eng, and mcp-gemini",
+                        "description": "Restrict ssh, mcp-internal, and mcp-gateway",
                         "action": "block",
                         "enabled": True,
-                        "expression": '((http.host in {"agy-ssh.titanhold.ca" "mcp-eng.titanhold.ca"} and (not ip.src.asnum in {812 3602 6327 13335 15169 19527 36040 132892 209242 395747 396982} or not ip.src.country in {"CA" "US"})) or (http.host eq "mcp-gemini.titanhold.ca" and not ip.src.asnum in {15169 19527 36040 396982}))',
+                        "expression": '((http.host in {"ssh.example.com" "mcp-internal.example.com"} and (not ip.src.asnum in {812 3602 6327 13335 15169 19527 36040 132892 209242 395747 396982} or not ip.src.country in {"CA" "US"})) or (http.host eq "mcp-gateway.example.com" and not ip.src.asnum in {15169 19527 36040 396982}))',
                     }
                 ],
             }
@@ -444,38 +444,38 @@ class TestApplyHardening(unittest.TestCase):
             hosting_count=len(trimmed_asns) - len(asndrop),
             zone_waf_configs=zone_cfg,
         )
-        rules = sc.tag_managed_rules(bundle["zones"]["titanhold.ca"], "waf")
+        rules = sc.tag_managed_rules(bundle["zones"]["example.com"], "waf")
         self.assertEqual(len(rules), 5)
         self.assertEqual([r["ref"] for r in rules], ["ceh_waf_1", "ceh_waf_2", "ceh_waf_3", "ceh_waf_4", "ceh_waf_5"])
         for r in rules:
             self.assertLessEqual(len(r["expression"]), 4096)
         self.assertLessEqual(len(rules[2]["expression"]), bb.RULE3_MAX_CHARS)
-        self.assertIn('http.host eq "intake.titanhold.ca"', rules[0]["expression"])
+        self.assertIn('http.host eq "intake.example.com"', rules[0]["expression"])
         self.assertIn('starts_with(http.request.uri.path, "/v1/admin/reports/")', rules[0]["expression"])
-        self.assertIn('http.host eq "ops.titanhold.ca"', rules[0]["expression"])
+        self.assertIn('http.host eq "ops.example.com"', rules[0]["expression"])
         self.assertIn('any(http.request.headers["content-type"][*] contains "application/json")', rules[0]["expression"])
         self.assertIn('(http.request.method eq "POST" and http.request.uri.path eq "/oauth/authorize")', rules[0]["expression"])
         self.assertIn('(http.request.method eq "DELETE" and http.request.uri.path eq "/mcp")', rules[0]["expression"])
-        self.assertIn('(http.host eq "mcp-gemini.titanhold.ca" and not http.request.uri.path in {', rules[0]["expression"])
-        self.assertIn('(http.host eq "mcp-eng.titanhold.ca" and http.request.method in {"POST" "DELETE" "OPTIONS"})', rules[0]["expression"])
-        self.assertIn('"mcp-gemini.titanhold.ca"', rules[1]["expression"])
-        self.assertIn('"mcp-eng.titanhold.ca"', rules[1]["expression"])
-        self.assertIn('"mcp-eng.titanhold.ca"', rules[2]["expression"])
-        self.assertIn('"mcp-eng.titanhold.ca"', rules[4]["expression"])
+        self.assertIn('(http.host eq "mcp-gateway.example.com" and not http.request.uri.path in {', rules[0]["expression"])
+        self.assertIn('(http.host eq "mcp-internal.example.com" and http.request.method in {"POST" "DELETE" "OPTIONS"})', rules[0]["expression"])
+        self.assertIn('"mcp-gateway.example.com"', rules[1]["expression"])
+        self.assertIn('"mcp-internal.example.com"', rules[1]["expression"])
+        self.assertIn('"mcp-internal.example.com"', rules[2]["expression"])
+        self.assertIn('"mcp-internal.example.com"', rules[4]["expression"])
         self.assertIn('/.well-known/mta-sts.txt', rules[1]["expression"])
         self.assertIn('/.well-known/agent-intake.json', rules[1]["expression"])
-        self.assertIn('http.host eq "ops.titanhold.ca"', rules[2]["expression"])
+        self.assertIn('http.host eq "ops.example.com"', rules[2]["expression"])
 
     def test_config_rules_ceh_cfg_1_and_2_and_guard_dropped_ceh_ref(self) -> None:
         z_cfg = {
-            "name": "titanhold.ca",
+            "name": "example.com",
             "rum_config_rule": {
                 "disable_rum_all": True,
                 "bic_exempt_endpoints": [
-                    {"host": "ops.titanhold.ca", "paths": ["/webhooks/github", "/mcp", "/healthz"]},
-                    {"host": "intake.titanhold.ca", "paths": ["/v1/reports", "/mcp"]},
-                    {"host": "mcp-gemini.titanhold.ca", "paths": ["/.well-known/oauth-authorization-server", "/oauth/token", "/mcp"]},
-                    {"host": "mcp-eng.titanhold.ca", "all_paths": True},
+                    {"host": "ops.example.com", "paths": ["/webhooks/github", "/mcp", "/healthz"]},
+                    {"host": "intake.example.com", "paths": ["/v1/reports", "/mcp"]},
+                    {"host": "mcp-gateway.example.com", "paths": ["/.well-known/oauth-authorization-server", "/oauth/token", "/mcp"]},
+                    {"host": "mcp-internal.example.com", "all_paths": True},
                 ],
             },
         }
@@ -485,10 +485,10 @@ class TestApplyHardening(unittest.TestCase):
         self.assertEqual(cfg_rules[0]["expression"], "true")
         self.assertEqual(cfg_rules[0]["action_parameters"], {"disable_rum": True})
         self.assertEqual(cfg_rules[1]["action_parameters"], {"bic": False, "disable_rum": True})
-        self.assertIn('http.host eq "ops.titanhold.ca"', cfg_rules[1]["expression"])
-        self.assertIn('http.host eq "intake.titanhold.ca"', cfg_rules[1]["expression"])
-        self.assertIn('http.host eq "mcp-gemini.titanhold.ca"', cfg_rules[1]["expression"])
-        self.assertIn('or http.host eq "mcp-eng.titanhold.ca")', cfg_rules[1]["expression"])
+        self.assertIn('http.host eq "ops.example.com"', cfg_rules[1]["expression"])
+        self.assertIn('http.host eq "intake.example.com"', cfg_rules[1]["expression"])
+        self.assertIn('http.host eq "mcp-gateway.example.com"', cfg_rules[1]["expression"])
+        self.assertIn('or http.host eq "mcp-internal.example.com")', cfg_rules[1]["expression"])
 
         # Verify guard_entrypoint_put refuses dropping live ceh_waf_5
         state = MockHardeningState()
@@ -524,7 +524,7 @@ class TestApplyHardening(unittest.TestCase):
 
         synthetic_asns = list(range(10001, 10121))
         synthetic_w3_expr = f"(ip.src.asnum in {{{' '.join(str(a) for a in synthetic_asns)}}} and not cf.client.bot)"
-        synthetic_w5_expr = '(http.host eq "agy-ssh.titanhold.ca" and not ip.src.asnum in {812 13335 15169})'
+        synthetic_w5_expr = '(http.host eq "ssh.example.com" and not ip.src.asnum in {812 13335 15169})'
         backup = {
             "result": {
                 "rules": [
@@ -539,7 +539,7 @@ class TestApplyHardening(unittest.TestCase):
                     {
                         "id": "r5",
                         "ref": "ceh_waf_5",
-                        "description": "Restrict agy-ssh.titanhold.ca to vetted ASNs",
+                        "description": "Restrict ssh.example.com to vetted ASNs",
                         "action": "block",
                         "enabled": True,
                         "expression": synthetic_w5_expr,
@@ -556,39 +556,89 @@ class TestApplyHardening(unittest.TestCase):
 
         r1 = waf_rules[0]["expression"]
         self.assertLess(len(r1), cze.CEH_WAF_1_MAX_CHARS, f"ceh_waf_1 too long: {len(r1)}")
-        self.assertIn(
-            'not http.host in {"intake.titanhold.ca" "mcp-eng.titanhold.ca" "mcp-gemini.titanhold.ca" "ops.titanhold.ca"}',
-            r1,
-        )
+        self.assertIn('http.host ne "intake.titanhold.ca"', r1)
         # EyeEh has moved to dedicated zone eyeeh.ca (data.eyeeh.ca)
         self.assertNotIn("eyeeh-data.titanhold.ca", r1)
-        self.assertIn('(http.host eq "mcp-gemini.titanhold.ca" and not http.request.uri.path in {', r1)
         for must_block in ('lower(http.request.uri.path) contains "/.git/"', '"/.env."', '"wlwmanifest.xml"', '"sqlmap"', '"/scripts/"'):
             self.assertIn(must_block, r1)
 
-        # Rules 2-4 must preserve extracted ASNs and active skip_hosts (excluding decommissioned agy-ssh and retired eyeeh-data),
-        # while enforcing Rule 2 (Tor + IP threat list) on public intake endpoint.
+        # Rules 2-4 must preserve extracted ASNs, enforcing Rule 2 (Tor + IP threat list)
+        # on public intake endpoint while skipping Rules 3-4 for intake.titanhold.ca.
         self.assertEqual(cze.extract_live_asns({"rules": waf_rules}), synthetic_asns)
-        for idx in (1, 2, 3):
-            self.assertNotIn('"agy-ssh.titanhold.ca"', waf_rules[idx]["expression"])
-            self.assertNotIn('"eyeeh-data.titanhold.ca"', waf_rules[idx]["expression"])
-            for host in ("mcp-eng.titanhold.ca", "mcp-gemini.titanhold.ca", "ops.titanhold.ca"):
-                self.assertIn(f'"{host}"', waf_rules[idx]["expression"])
         self.assertNotIn('"intake.titanhold.ca"', waf_rules[1]["expression"])
         self.assertIn('"intake.titanhold.ca"', waf_rules[2]["expression"])
         self.assertIn('"intake.titanhold.ca"', waf_rules[3]["expression"])
 
-        # http_config_settings: ceh_cfg_1 before ceh_cfg_2, starts_with prefixes, zero literal '*'
+        # http_config_settings: ceh_cfg_1 before ceh_cfg_2, zero literal '*'
         cfg_rules = compiled["http_config_settings"]
         self.assertEqual([r["ref"] for r in cfg_rules], ["ceh_cfg_1", "ceh_cfg_2"])
         self.assertTrue(cfg_rules[0]["action_parameters"]["disable_rum"])
         cfg2_expr = cfg_rules[1]["expression"]
         self.assertNotIn("*", cfg2_expr)
-        self.assertIn('starts_with(http.request.uri.path, "/api/")', cfg2_expr)
-        self.assertIn('starts_with(http.request.uri.path, "/watchdog/lease/")', cfg2_expr)
-        self.assertIn('"/llms.txt"', cfg2_expr)
+        self.assertIn('http.host eq "intake.titanhold.ca"', cfg2_expr)
         self.assertIn('"/v1/challenge"', cfg2_expr)
-        self.assertIn('"/.well-known/oauth-authorization-server"', cfg2_expr)
+        self.assertIn('"/v1/reports"', cfg2_expr)
+
+        # Synthetic multi-host fragment directory (ops.example.com + mcp-gateway.example.com)
+        with tempfile.TemporaryDirectory() as td:
+            synth_dir = Path(td)
+            (synth_dir / "00-base.json").write_text(
+                (frags_dir / "00-base.json").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            (synth_dir / "ops.json").write_text(
+                json.dumps(
+                    {
+                        "service": "ops",
+                        "compact_method_exempt_hosts": ["ops.example.com"],
+                        "skip_hosts": ["ops.example.com"],
+                        "exempt_paths": [],
+                        "bic_exempt_endpoints": [
+                            {
+                                "host": "ops.example.com",
+                                "paths": ["/webhooks/github", "/healthz"],
+                                "path_prefixes": ["/api/", "/jobs/"],
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (synth_dir / "mcp.json").write_text(
+                json.dumps(
+                    {
+                        "service": "mcp",
+                        "compact_method_exempt_hosts": ["mcp-gateway.example.com"],
+                        "skip_hosts": ["mcp-gateway.example.com"],
+                        "exempt_paths": [],
+                        "endpoint_exceptions": [
+                            {
+                                "host": "mcp-gateway.example.com",
+                                "allowed_paths_only": ["/.well-known/oauth-authorization-server", "/mcp"],
+                                "rules": [1],
+                            }
+                        ],
+                        "bic_exempt_endpoints": [
+                            {
+                                "host": "mcp-gateway.example.com",
+                                "paths": ["/.well-known/oauth-authorization-server", "/mcp"],
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            synth_compiled = cze.compile_zone_entrypoints("example.com", synth_dir, backup)
+            synth_r1 = synth_compiled["http_request_firewall_custom"][0]["expression"]
+            self.assertIn('not http.host in {"mcp-gateway.example.com" "ops.example.com"}', synth_r1)
+            self.assertIn('(http.host eq "mcp-gateway.example.com" and not http.request.uri.path in {', synth_r1)
+            for idx in (1, 2, 3):
+                for host in ("mcp-gateway.example.com", "ops.example.com"):
+                    self.assertIn(f'"{host}"', synth_compiled["http_request_firewall_custom"][idx]["expression"])
+            synth_cfg2 = synth_compiled["http_config_settings"][1]["expression"]
+            self.assertIn('starts_with(http.request.uri.path, "/api/")', synth_cfg2)
+            self.assertIn('starts_with(http.request.uri.path, "/jobs/")', synth_cfg2)
+            self.assertIn('"/.well-known/oauth-authorization-server"', synth_cfg2)
 
         # EyeEh cache/transform/hdr_2 removed from titanhold.ca
         self.assertEqual(compiled["http_request_cache_settings"], [])
@@ -672,7 +722,7 @@ class TestApplyHardening(unittest.TestCase):
         with self.assertRaises(ValueError) as ctx:
             ah._build_config_rules({
                 "disable_rum_all": True,
-                "bic_exempt_endpoints": [{"host": "ops.titanhold.ca", "paths": ["/api/*"]}],
+                "bic_exempt_endpoints": [{"host": "ops.example.com", "paths": ["/api/*"]}],
             })
         self.assertIn("path_prefixes", str(ctx.exception))
 

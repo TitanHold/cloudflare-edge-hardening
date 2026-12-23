@@ -921,13 +921,17 @@ def load_zones_from_config(config_path: Path) -> tuple[list[dict], str | None, s
         if not name or not zid:
             continue
         wcfg = z.get("waf") or {}
-        profile = str(wcfg.get("profile") or ("strict" if name == "paolucci.ca" else "open_source")).lower()
+        profile = str(wcfg.get("profile") or "open_source").lower()
         allowed = set(str(c).upper() for c in (wcfg.get("allowed_countries") or ["CA", "US"]))
         zones.append({"name": name, "zone_id": zid, "profile": profile, "allowed_countries": allowed})
         if profile == "strict":
             skip = {str(h).lower() for h in (wcfg.get("skip_hosts") or [])}
             if name.lower() not in skip:
                 strict_hosts.add(name.lower())
+            for sh in wcfg.get("strict_hosts") or []:
+                sh_norm = str(sh).strip().lower()
+                if sh_norm and sh_norm not in skip:
+                    strict_hosts.add(sh_norm)
     account_id = str(cfg.get("account_id") or "").strip() or None
     api_token = str(cfg.get("api_token") or "").strip() or None
     return zones, account_id, api_token, strict_hosts
@@ -941,6 +945,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--env-file", type=Path, help="Optional .env file containing CLOUDFLARE_API_TOKEN & CLOUDFLARE_ACCOUNT_ID")
     parser.add_argument("--waf-bundle", type=Path, default=Path("output/waf_rules.json"), help="Optional waf_rules.json to cross-check Rule 3 ASN coverage")
     parser.add_argument("--zone", action="append", default=[], help="Explicit zone spec: name:zone_id[:strict|open_source] (repeatable)")
+    parser.add_argument("--strict-host", action="append", default=[], help="Hostname expected to enforce strict CA/US geo-blocking in RUM audit (repeatable)")
     parser.add_argument("--hours", type=int, default=72, help="Lookback window in hours (default: 72, max: 720)")
     parser.add_argument("--max-events", type=int, default=6000, help="Max paginated firewall events per zone (default: 6000)")
     parser.add_argument("--no-rum", action="store_true", help="Skip account-level RUM pageload analysis")
@@ -953,7 +958,7 @@ def main(argv: list[str] | None = None) -> int:
 
     env_map = parse_env_file(args.env_file) if args.env_file else {}
     zones: list[dict] = []
-    strict_hosts: set[str] = {"paolucci.ca", "andrew.paolucci.ca", "farm.paolucci.ca", "medical.paolucci.ca"}
+    strict_hosts: set[str] = {h.strip().lower() for h in args.strict_host if h and h.strip()}
     account_id = os.environ.get("CLOUDFLARE_ACCOUNT_ID") or env_map.get("CLOUDFLARE_ACCOUNT_ID") or env_map.get("CF_ACCOUNT_ID")
     token = os.environ.get("CLOUDFLARE_API_TOKEN") or env_map.get("CLOUDFLARE_API_TOKEN") or env_map.get("CF_ANALYTICS_READ_TOKEN")
 
@@ -968,8 +973,10 @@ def main(argv: list[str] | None = None) -> int:
         parts = [p.strip() for p in raw_z.split(":")]
         if len(parts) < 2 or not parts[0] or not parts[1]:
             parser.error(f"Invalid --zone spec {raw_z!r} (expected name:zone_id[:strict|open_source])")
-        prof = parts[2].lower() if len(parts) >= 3 and parts[2] else ("strict" if parts[0] == "paolucci.ca" else "open_source")
+        prof = parts[2].lower() if len(parts) >= 3 and parts[2] else "open_source"
         zones.append({"name": parts[0], "zone_id": parts[1], "profile": prof, "allowed_countries": {"CA", "US"}})
+        if prof == "strict":
+            strict_hosts.add(parts[0].lower())
 
     if not token:
         print("Error: missing CLOUDFLARE_API_TOKEN (pass via env, --env-file, or --config).", file=sys.stderr)
@@ -977,9 +984,6 @@ def main(argv: list[str] | None = None) -> int:
 
     if not zones:
         zones = discover_zones_via_api(token)
-        for z in zones:
-            if z["name"] == "paolucci.ca":
-                z["profile"] = "strict"
 
     hours = max(1, min(720, int(args.hours)))
     now = datetime.now(timezone.utc)

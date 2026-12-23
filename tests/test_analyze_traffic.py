@@ -41,7 +41,7 @@ class TestAnalyzeTraffic(unittest.TestCase):
     def test_utility_host_misuse_detection(self) -> None:
         self.assertFalse(at.is_utility_host_misuse("mta-sts.titanhold.ca", "/.well-known/mta-sts.txt"))
         self.assertTrue(at.is_utility_host_misuse("mta-sts.titanhold.ca", "/"))
-        self.assertTrue(at.is_utility_host_misuse("mta-sts.paolucci.ca", "/app.js"))
+        self.assertTrue(at.is_utility_host_misuse("mta-sts.example.com", "/app.js"))
         self.assertFalse(at.is_utility_host_misuse("titanhold.ca", "/"))
 
     def test_analyze_zone_firewall_detects_gaps_bypasses_bursts_and_unlisted_asns(self) -> None:
@@ -63,7 +63,7 @@ class TestAnalyzeTraffic(unittest.TestCase):
                     "userAgent": "Mozilla/5.0 (l9scan/2.0)",
                 }
             )
-        # 25 challenge solves/bypasses on mta-sts.paolucci.ca
+        # 25 challenge solves/bypasses on mta-sts.example.com
         for i in range(25):
             events.append(
                 {
@@ -74,7 +74,7 @@ class TestAnalyzeTraffic(unittest.TestCase):
                     "clientAsn": 14618,
                     "clientASNDescription": "Amazon.com, Inc.",
                     "clientCountryName": "US",
-                    "clientRequestHTTPHost": "mta-sts.paolucci.ca",
+                    "clientRequestHTTPHost": "mta-sts.example.com",
                     "clientRequestHTTPMethodName": "GET",
                     "clientRequestPath": "/",
                     "userAgent": "",
@@ -106,7 +106,7 @@ class TestAnalyzeTraffic(unittest.TestCase):
         self.assertEqual(res["unlisted_offender_asns"][0]["events"], 30)
         self.assertTrue(len(res["challenge_bypasses_and_solves"]) >= 2)
         self.assertEqual(res["discovery_false_positives"][0]["path"], "/robots.txt")
-        self.assertEqual(res["utility_host_misuse"][0]["host"], "mta-sts.paolucci.ca")
+        self.assertEqual(res["utility_host_misuse"][0]["host"], "mta-sts.example.com")
         self.assertTrue(any(b["hour"] == "2026-12-17T10Z" for b in res["hourly_bursts"]))
 
     def test_analyze_zone_firewall_skips_blocked_utility_and_internal_discovery(self) -> None:
@@ -119,7 +119,7 @@ class TestAnalyzeTraffic(unittest.TestCase):
                 "clientAsn": 14618,
                 "clientASNDescription": "Amazon.com, Inc.",
                 "clientCountryName": "US",
-                "clientRequestHTTPHost": "mta-sts.paolucci.ca",
+                "clientRequestHTTPHost": "mta-sts.example.com",
                 "clientRequestHTTPMethodName": "GET",
                 "clientRequestPath": "/",
                 "userAgent": "",
@@ -145,7 +145,7 @@ class TestAnalyzeTraffic(unittest.TestCase):
                 "clientAsn": 14061,
                 "clientASNDescription": "DigitalOcean",
                 "clientCountryName": "US",
-                "clientRequestHTTPHost": "mcp-eng.titanhold.ca",
+                "clientRequestHTTPHost": "mcp-internal.example.com",
                 "clientRequestHTTPMethodName": "GET",
                 "clientRequestPath": "/robots.txt",
                 "userAgent": "",
@@ -158,7 +158,7 @@ class TestAnalyzeTraffic(unittest.TestCase):
                 "clientAsn": 14061,
                 "clientASNDescription": "DigitalOcean",
                 "clientCountryName": "US",
-                "clientRequestHTTPHost": "mcp-gemini.titanhold.ca",
+                "clientRequestHTTPHost": "mcp-gateway.example.com",
                 "clientRequestHTTPMethodName": "GET",
                 "clientRequestPath": "/robots.txt",
                 "userAgent": "",
@@ -171,7 +171,7 @@ class TestAnalyzeTraffic(unittest.TestCase):
                 "clientAsn": 14061,
                 "clientASNDescription": "DigitalOcean",
                 "clientCountryName": "US",
-                "clientRequestHTTPHost": "agy-ssh.titanhold.ca",
+                "clientRequestHTTPHost": "agy-ssh.example.com",
                 "clientRequestHTTPMethodName": "GET",
                 "clientRequestPath": "/robots.txt",
                 "userAgent": "",
@@ -197,7 +197,7 @@ class TestAnalyzeTraffic(unittest.TestCase):
                 "clientAsn": 14061,
                 "clientASNDescription": "DigitalOcean",
                 "clientCountryName": "DE",
-                "clientRequestHTTPHost": "paolucci.ca",
+                "clientRequestHTTPHost": "example.com",
                 "clientRequestHTTPMethodName": "GET",
                 "clientRequestPath": "/robots.txt",
                 "userAgent": "",
@@ -208,7 +208,7 @@ class TestAnalyzeTraffic(unittest.TestCase):
             {"action": "managed_challenge", "host": "mta-sts.guap.ca", "path": "/favicon.ico", "events": 1}
         ])
         self.assertEqual(res["discovery_false_positives"], [
-            {"action": "block", "host": "paolucci.ca", "path": "/robots.txt", "events": 1}
+            {"action": "block", "host": "example.com", "path": "/robots.txt", "events": 1}
         ])
 
     def test_analyze_zone_firewall_ignores_botfight_in_rule1_and_discovery_gaps(self) -> None:
@@ -221,7 +221,7 @@ class TestAnalyzeTraffic(unittest.TestCase):
                 "clientAsn": 45102,
                 "clientASNDescription": "Alibaba",
                 "clientCountryName": "SG",
-                "clientRequestHTTPHost": "paolucci.ca",
+                "clientRequestHTTPHost": "example.com",
                 "clientRequestHTTPMethodName": "GET",
                 "clientRequestPath": "/fling.php",
                 "userAgent": "python-requests/2.34",
@@ -312,9 +312,9 @@ class TestAnalyzeTraffic(unittest.TestCase):
             [
                 {"sum": {"visits": 50}, "count": 50, "dimensions": {"requestHost": "mta-sts.guap.ca", "requestPath": "/", "countryName": "US", "userAgentBrowser": "Chrome", "bot": 0}},
                 {"sum": {"visits": 4}, "count": 4, "dimensions": {"requestHost": "guap.ca", "requestPath": "/", "countryName": "US", "userAgentBrowser": "ChromeHeadless", "bot": 1}},
-                {"sum": {"visits": 2}, "count": 2, "dimensions": {"requestHost": "paolucci.ca", "requestPath": "/", "countryName": "DE", "userAgentBrowser": "Chrome", "bot": 0}},
+                {"sum": {"visits": 2}, "count": 2, "dimensions": {"requestHost": "example.com", "requestPath": "/", "countryName": "DE", "userAgentBrowser": "Chrome", "bot": 0}},
             ],
-            strict_hosts={"paolucci.ca"},
+            strict_hosts={"example.com"},
         )
         self.assertEqual(rum_res["utility_host_pollution_visits"], 50)
         self.assertEqual(len(rum_res["headless_or_bot_rows"]), 1)
@@ -389,6 +389,63 @@ class TestAnalyzeTraffic(unittest.TestCase):
         self.assertIn('lower(http.user_agent) contains "l9scan"', r1)
         self.assertIn('starts_with(lower(http.user_agent), "http://")', r1)
         self.assertIn('starts_with(lower(http.user_agent), "https://")', r1)
+
+    def test_load_zones_and_cli_strict_hosts_default_empty(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "config.json"
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "account_id": "acc_123",
+                        "api_token": "tok_123",
+                        "zones": [
+                            {"name": "strict.example.com", "zone_id": "z1", "waf": {"profile": "strict", "strict_hosts": ["app.strict.example.com"]}},
+                            {"name": "oss.example.com", "zone_id": "z2", "waf": {}},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            zones, acct, tok, strict_hosts = at.load_zones_from_config(cfg_path)
+            self.assertEqual(acct, "acc_123")
+            self.assertEqual(tok, "tok_123")
+            self.assertEqual(zones[0]["profile"], "strict")
+            self.assertEqual(zones[1]["profile"], "open_source")
+            self.assertEqual(strict_hosts, {"strict.example.com", "app.strict.example.com"})
+
+        seen_strict_hosts: list[set[str]] = []
+
+        def fake_rum(rows, strict_hosts=None):
+            seen_strict_hosts.append(set(strict_hosts or set()))
+            return {
+                "total_rum_visits": 0,
+                "utility_host_pollution_visits": 0,
+                "utility_host_pollution_pct": 0.0,
+                "utility_host_rows": [],
+                "headless_or_bot_rows": [],
+                "suspicious_path_rows": [],
+                "strict_geo_slip_rows": [],
+            }
+
+        with (
+            patch.dict("os.environ", {"CLOUDFLARE_API_TOKEN": "tok", "CLOUDFLARE_ACCOUNT_ID": "acc"}, clear=True),
+            patch.object(at, "fetch_paginated_firewall_events", return_value=([], False)),
+            patch.object(at, "fetch_http_1h_groups", return_value=[]),
+            patch.object(at, "gql_request", return_value={"viewer": {"accounts": [{"rumPageloadEventsAdaptiveGroups": []}]}}),
+            patch.object(at, "analyze_rum_slipthrough", side_effect=fake_rum),
+        ):
+            rc1 = at.main(["--zone", "oss.example.com:z1", "--no-access", "--json"])
+            rc2 = at.main([
+                "--zone", "oss.example.com:z1",
+                "--strict-host", "App.Example.com",
+                "--strict-host", "portal.example.com",
+                "--no-access",
+                "--json",
+            ])
+        self.assertEqual(rc1, 0)
+        self.assertEqual(rc2, 0)
+        self.assertEqual(seen_strict_hosts[0], set())
+        self.assertEqual(seen_strict_hosts[1], {"app.example.com", "portal.example.com"})
 
 
 if __name__ == "__main__":
