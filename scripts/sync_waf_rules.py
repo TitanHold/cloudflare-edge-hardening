@@ -114,7 +114,7 @@ def sync_waf_rules(
             resolved_token = (token or os.environ.get("CLOUDFLARE_API_TOKEN", "")).strip()
             resolved_account = (account_id or os.environ.get("CLOUDFLARE_ACCOUNT_ID", "")).strip()
             if not resolved_token:
-                raise ValueError("Missing CLOUDFLARE_API_TOKEN or --token for --check-live")
+                raise ValueError("Missing CLOUDFLARE_API_TOKEN for --check-live")
             if not resolved_account:
                 raise ValueError("Missing CLOUDFLARE_ACCOUNT_ID or --account-id for --check-live")
             client = CloudflareClient(token=resolved_token, base_url=base_url, timeout=30)
@@ -149,7 +149,7 @@ def sync_waf_rules(
     resolved_token = (token or os.environ.get("CLOUDFLARE_API_TOKEN", "")).strip()
     resolved_account = (account_id or os.environ.get("CLOUDFLARE_ACCOUNT_ID", "")).strip()
     if not resolved_token:
-        raise ValueError("Missing CLOUDFLARE_API_TOKEN or --token")
+        raise ValueError("Missing CLOUDFLARE_API_TOKEN")
     if not resolved_account:
         raise ValueError("Missing CLOUDFLARE_ACCOUNT_ID or --account-id")
 
@@ -213,7 +213,6 @@ def main() -> int:
         help="Optional config JSON containing zones[].name (used if --zones is omitted or in addition to --zones)",
     )
     parser.add_argument("--account-id", default=None, help="Cloudflare Account ID")
-    parser.add_argument("--token", default=None, help="Cloudflare API Token")
     parser.add_argument("--dry-run", action="store_true", help="Validate bundle without calling Cloudflare API")
     parser.add_argument(
         "--check-live",
@@ -233,7 +232,7 @@ def main() -> int:
             bundle_path=args.bundle,
             zone_names=zones,
             account_id=args.account_id,
-            token=args.token,
+            token=None,
             dry_run=args.dry_run,
             force=args.force,
             check_live=args.check_live,
