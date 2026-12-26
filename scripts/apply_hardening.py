@@ -605,7 +605,7 @@ def apply_hardening_config(
         if check_live:
             resolved_token = (token or os.environ.get("CLOUDFLARE_API_TOKEN", "")).strip()
             if not resolved_token:
-                raise ValueError("Missing Cloudflare API token for --check-live. Set CLOUDFLARE_API_TOKEN or pass --token.")
+                raise ValueError("Missing Cloudflare API token for --check-live. Set CLOUDFLARE_API_TOKEN.")
             client = CloudflareClient(token=resolved_token, base_url=base_url, poll_interval=poll_interval)
             cfg_acc = (config.get("account_id") or "").strip()
             resolved_acc = (account_id or os.environ.get("CLOUDFLARE_ACCOUNT_ID", "")).strip()
@@ -627,7 +627,7 @@ def apply_hardening_config(
 
     resolved_token = (token or os.environ.get("CLOUDFLARE_API_TOKEN", "")).strip()
     if not resolved_token:
-        raise ValueError("Missing Cloudflare API token. Set CLOUDFLARE_API_TOKEN or pass --token.")
+        raise ValueError("Missing Cloudflare API token. Set CLOUDFLARE_API_TOKEN.")
 
     client = CloudflareClient(token=resolved_token, base_url=base_url, poll_interval=poll_interval)
 
@@ -693,7 +693,6 @@ def main() -> int:
     )
     parser.add_argument("--config", type=Path, required=True, help="Path to JSON configuration file")
     parser.add_argument("--account-id", default=None, help="Cloudflare Account ID (overrides config / env var)")
-    parser.add_argument("--token", default=None, help="Cloudflare API Token (defaults to CLOUDFLARE_API_TOKEN)")
     parser.add_argument("--dry-run", action="store_true", help="Print planned changes without calling Cloudflare API")
     parser.add_argument(
         "--check-live",
@@ -715,7 +714,7 @@ def main() -> int:
         apply_hardening_config(
             config=cfg,
             account_id=args.account_id,
-            token=args.token,
+            token=None,
             dry_run=args.dry_run,
             base_url=args.base_url,
             force=args.force,

@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import shlex
 import sys
 from pathlib import Path
 
@@ -320,16 +321,19 @@ def format_cf_commands(
     cf_version: str,
     phases: list[str] | tuple[str, ...] | None = None,
 ) -> list[str]:
+    safe_zone = bb._validate_wf_host(zone_name, "--zone")
+    q_zone = shlex.quote(safe_zone)
     cmds: list[str] = []
     target_phases = COMPILED_PHASES if phases is None else phases
     for phase in target_phases:
-        fp = (out_dir / f"{zone_name}-{phase}.json").as_posix()
+        fp = (out_dir / f"{safe_zone}-{phase}.json").as_posix()
+        q_fp = shlex.quote(fp)
         if cf_version == "1.1":
-            cmds.append(f'cf rulesets entrypoint replace {phase} --zone {zone_name} --validate-only --body "$(cat {fp})"')
-            cmds.append(f'cf rulesets entrypoint replace {phase} --zone {zone_name} --body "$(cat {fp})"')
+            cmds.append(f'cf rulesets entrypoint replace {phase} --zone {q_zone} --validate-only --body "$(cat {q_fp})"')
+            cmds.append(f'cf rulesets entrypoint replace {phase} --zone {q_zone} --body "$(cat {q_fp})"')
         else:
-            cmds.append(f"cf rulesets entrypoint replace --zone-name {zone_name} --phase {phase} --validate-only --file {fp}")
-            cmds.append(f"cf rulesets entrypoint replace --zone-name {zone_name} --phase {phase} --file {fp}")
+            cmds.append(f"cf rulesets entrypoint replace --zone-name {q_zone} --phase {phase} --validate-only --file {q_fp}")
+            cmds.append(f"cf rulesets entrypoint replace --zone-name {q_zone} --phase {phase} --file {q_fp}")
     return cmds
 
 
@@ -345,13 +349,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--out-dir", type=Path, default=SCRIPTS_DIR.parent / "output")
     ap.add_argument("--cf-cli-version", choices=["1.1", "1.2"], default="1.1")
     args = ap.parse_args(argv)
+    safe_zone = bb._validate_wf_host(args.zone, "--zone")
 
     live_waf = json.loads(args.live_backup.read_text(encoding="utf-8"))
     asns = load_asns_from_bundle(args.waf_bundle) if args.waf_bundle is not None else None
-    phase_backups = load_phase_backups_dir(args.live_backups_dir, args.zone) if args.live_backups_dir is not None else None
+    phase_backups = load_phase_backups_dir(args.live_backups_dir, safe_zone) if args.live_backups_dir is not None else None
 
     compiled = compile_zone_entrypoints(
-        args.zone,
+        safe_zone,
         args.fragments_dir,
         live_waf,
         asns=asns,
@@ -360,11 +365,14 @@ def main(argv: list[str] | None = None) -> int:
         allow_drop_refs=set(args.allow_drop_refs),
     )
     args.out_dir.mkdir(parents=True, exist_ok=True)
+    out_root = args.out_dir.resolve()
     written_phases: list[str] = []
     for phase, rules in compiled.items():
         if not rules:
             continue
-        dest = args.out_dir / f"{args.zone}-{phase}.json"
+        dest = (args.out_dir / f"{safe_zone}-{phase}.json").resolve()
+        if not dest.is_relative_to(out_root):
+            raise ValueError(f"Refusing to write outside --out-dir: {dest}")
         dest.write_bytes((json.dumps({"rules": rules}, indent=2) + "\n").encode("utf-8"))
         written_phases.append(phase)
 
@@ -373,11 +381,11 @@ def main(argv: list[str] | None = None) -> int:
     r3_asns = len(extract_live_asns({"rules": compiled["http_request_firewall_custom"]}))
     checked = sorted(set((phase_backups or {}).keys()) | {"http_request_firewall_custom"})
     print(
-        f"Compiled {args.zone}: ceh_waf_1={r1_len} chars (<{CEH_WAF_1_MAX_CHARS}), "
+        f"Compiled {safe_zone}: ceh_waf_1={r1_len} chars (<{CEH_WAF_1_MAX_CHARS}), "
         f"ceh_waf_3={len(r3_expr)} chars ({r3_asns} ASNs), "
         f"ref-superset verified={len(checked)} phase(s)"
     )
-    for cmd in format_cf_commands(args.zone, args.out_dir, args.cf_cli_version, phases=written_phases):
+    for cmd in format_cf_commands(safe_zone, args.out_dir, args.cf_cli_version, phases=written_phases):
         print(cmd)
     return 0
 

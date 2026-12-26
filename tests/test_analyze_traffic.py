@@ -369,6 +369,43 @@ class TestAnalyzeTraffic(unittest.TestCase):
             self.assertEqual(mock_gql.call_count, 2)
             self.assertEqual(mock_gql.call_args_list[1][0][2]["until"], "2026-12-17T11:00:00Z")
 
+        # Inclusive datetime_leq boundary retains all same-second events and deduplicates rayName overlap
+        self.assertIn("datetime_leq", at.FW_PAGE_QUERY)
+        self.assertNotIn("datetime_lt", at.FW_PAGE_QUERY)
+        overlap_pages = [
+            {
+                "viewer": {
+                    "zones": [
+                        {
+                            "firewallEventsAdaptive": [
+                                {"datetime": "2026-12-17T12:00:00Z", "rayName": "ray1", "action": "block"},
+                                {"datetime": "2026-12-17T11:00:00Z", "rayName": "ray2", "action": "block"},
+                            ]
+                        }
+                    ]
+                }
+            },
+            {
+                "viewer": {
+                    "zones": [
+                        {
+                            "firewallEventsAdaptive": [
+                                {"datetime": "2026-12-17T11:00:00Z", "rayName": "ray2", "action": "block"},
+                                {"datetime": "2026-12-17T11:00:00Z", "rayName": "ray3", "action": "block"},
+                            ]
+                        }
+                    ]
+                }
+            },
+            {"viewer": {"zones": [{"firewallEventsAdaptive": []}]}},
+        ]
+        with patch.object(at, "gql_request", side_effect=overlap_pages):
+            evs2, trunc2 = at.fetch_paginated_firewall_events(
+                "tok", "zid", "2026-12-17T00:00:00Z", "2026-12-17T13:00:00Z", max_events=10, page_size=2
+            )
+            self.assertFalse(trunc2)
+            self.assertEqual([e["rayName"] for e in evs2], ["ray1", "ray2", "ray3"])
+
     def test_rule1_includes_mta_sts_lock_wp_json_ds_store_l9scan_and_url_ua(self) -> None:
         import build_blocklist as bb
 

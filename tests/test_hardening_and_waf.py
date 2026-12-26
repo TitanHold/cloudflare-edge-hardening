@@ -807,6 +807,40 @@ class TestApplyHardening(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "query_string.exclude.all = true"):
                 cze.compile_zone_entrypoints("eyeeh.ca", bad_dir, ok_backup)
 
+    def test_exact_discovery_exemptions_encoded_sqli_zone_validation_and_feed_bounds(self) -> None:
+        import build_blocklist as bb
+        import compile_zone_entrypoints as cze
+
+        bundle = bb.build_waf_rules_bundle(
+            waf_blocked_asns=[14061],
+            list_name="us_ca_untrustworthy",
+            generated_utc="2026-12-26 00:00:00 UTC",
+            asndrop_count=1,
+            hosting_count=0,
+            zone_waf_configs={"example.com": {"profile": "strict"}},
+        )
+        rules = bundle["zones"]["example.com"]
+        r1 = rules[0]["expression"]
+        self.assertNotIn('"union select"', r1)
+        self.assertIn('"union+select"', r1)
+        self.assertIn('"union%20select"', r1)
+        self.assertIn('"union/*"', r1)
+        for rule in rules[1:]:
+            expr = rule["expression"]
+            self.assertNotIn('ends_with(lower(http.request.uri.path), "/llms.txt")', expr)
+            self.assertNotIn('ends_with(lower(http.request.uri.path), "/sitemap.xml")', expr)
+            self.assertIn('"/llms.txt"', expr)
+            self.assertIn('"/sitemap.xml"', expr)
+
+        with self.assertRaises(ValueError):
+            cze.format_cf_commands("../evil", Path("output"), "1.1")
+        cmds_quoted = cze.format_cf_commands("example.com", Path("out dir/sub"), "1.2")
+        self.assertTrue(any("'out dir/sub/example.com-http_request_firewall_custom.json'" in c for c in cmds_quoted))
+
+        _, data, err = bb.fetch_one("insecure", "http://example.com/feed.txt")
+        self.assertIsNone(data)
+        self.assertIn("non-HTTPS", err or "")
+
 
 if __name__ == "__main__":
     unittest.main()

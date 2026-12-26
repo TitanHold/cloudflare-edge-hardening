@@ -80,10 +80,11 @@ query FirewallPage($zoneTag: string!, $since: Time!, $until: Time!, $limit: Int!
     zones(filter: { zoneTag: $zoneTag }) {
       firewallEventsAdaptive(
         limit: $limit,
-        filter: { datetime_geq: $since, datetime_lt: $until },
+        filter: { datetime_geq: $since, datetime_leq: $until },
         orderBy: [datetime_DESC]
       ) {
         datetime
+        rayName
         action
         source
         ruleId
@@ -229,6 +230,20 @@ def discover_zones_via_api(token: str, timeout: int = 20) -> list[dict]:
     ]
 
 
+def _event_dedup_key(ev: dict) -> tuple[str, bool]:
+    """Returns `(key, is_unique_ray)` for deduplicating overlapping page boundaries."""
+    dt_str = str(ev.get("datetime") or "")
+    ray = str(ev.get("rayName") or "").strip()
+    if ray:
+        key = json.dumps(
+            [dt_str, ray, ev.get("ruleId"), ev.get("action"), ev.get("clientRequestPath")],
+            sort_keys=True,
+        )
+        return key, True
+    key = json.dumps(ev, sort_keys=True, default=str)
+    return key, False
+
+
 def fetch_paginated_firewall_events(
     token: str,
     zone_id: str,
@@ -238,10 +253,14 @@ def fetch_paginated_firewall_events(
     page_size: int = 2000,
 ) -> tuple[list[dict], bool]:
     """
-    Paginates `firewallEventsAdaptive` backwards via `datetime_lt` cursor up to `max_events`.
+    Paginates `firewallEventsAdaptive` backwards via inclusive `datetime_leq` cursor
+    with boundary deduplication (by `rayName` or boundary multiplicity) up to `max_events`.
     Returns `(events, truncated)`. Never selects `clientIP`.
     """
     collected: list[dict] = []
+    seen_ray_keys: set[str] = set()
+    prev_boundary_dt = ""
+    prev_boundary_counts: dict[str, int] = {}
     cursor_until = until_iso
     truncated = False
     max_pages = max(1, (max_events + page_size - 1) // page_size)
@@ -261,13 +280,48 @@ def fetch_paginated_firewall_events(
         batch = (zones[0].get("firewallEventsAdaptive") if zones else None) or []
         if not batch:
             break
-        collected.extend(batch)
+
+        skip_counts = dict(prev_boundary_counts)
+        added_this_page = 0
+        for ev in batch:
+            ev_dt = str(ev.get("datetime") or "")
+            key, is_ray = _event_dedup_key(ev)
+            if is_ray:
+                if key in seen_ray_keys:
+                    continue
+                seen_ray_keys.add(key)
+            elif prev_boundary_dt and ev_dt == prev_boundary_dt:
+                left = skip_counts.get(key, 0)
+                if left > 0:
+                    skip_counts[key] = left - 1
+                    continue
+            collected.append(ev)
+            added_this_page += 1
+            if len(collected) >= max_events:
+                break
+
         if len(batch) < batch_limit:
             break
         oldest_dt = str(batch[-1].get("datetime") or "")
-        if not oldest_dt or oldest_dt >= cursor_until:
+        if not oldest_dt or (oldest_dt > cursor_until) or (oldest_dt == cursor_until and added_this_page == 0):
             truncated = True
             break
+        if added_this_page == 0:
+            truncated = True
+            break
+
+        # Track multiplicity of events at `oldest_dt` for the next inclusive overlap page.
+        next_boundary_counts: dict[str, int] = {}
+        if oldest_dt == prev_boundary_dt:
+            next_boundary_counts.update(prev_boundary_counts)
+        for ev in batch:
+            if str(ev.get("datetime") or "") != oldest_dt:
+                continue
+            key, is_ray = _event_dedup_key(ev)
+            if not is_ray:
+                next_boundary_counts[key] = next_boundary_counts.get(key, 0) + 1
+        prev_boundary_dt = oldest_dt
+        prev_boundary_counts = next_boundary_counts
         cursor_until = oldest_dt
     else:
         if len(collected) >= max_events:

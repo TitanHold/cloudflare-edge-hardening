@@ -19,6 +19,7 @@ import collections
 import concurrent.futures
 import csv
 import datetime as dt
+import http.client
 import io
 import ipaddress
 import json
@@ -27,6 +28,7 @@ import re
 import socket
 import sys
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -311,16 +313,51 @@ def sanitize_desc(text: str, max_len: int = 120) -> str:
 # Concurrent Feed Fetching & Parsing
 # ---------------------------------------------------------------------------
 
+MAX_FEED_BYTES = 64 * 1024 * 1024  # 64 MiB per-feed safety ceiling
+FEED_FETCH_RETRIES = 2
+
+
+class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not str(newurl).lower().startswith("https://"):
+            raise urllib.error.URLError(f"Refusing non-HTTPS redirect target: {newurl}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_HTTPS_OPENER = urllib.request.build_opener(_HttpsOnlyRedirectHandler())
+
+
 def fetch_one(name: str, url: str, timeout: int = 25) -> tuple[str, str | None, str | None]:
+    if not url.lower().startswith("https://"):
+        return name, None, f"Refusing non-HTTPS feed URL: {url}"
     req = urllib.request.Request(
         url,
         headers={"User-Agent": "Cloudflare-US-CA-Blocklist-Builder/2.0 (+https://developers.cloudflare.com)"},
     )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return name, resp.read().decode("utf-8", "ignore"), None
-    except Exception as exc:
-        return name, None, str(exc)
+    last_err = "unknown error"
+    for attempt in range(FEED_FETCH_RETRIES + 1):
+        try:
+            with _HTTPS_OPENER.open(req, timeout=timeout) as resp:
+                chunks: list[bytes] = []
+                total = 0
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > MAX_FEED_BYTES:
+                        raise ValueError(f"Feed '{name}' exceeded {MAX_FEED_BYTES} bytes limit")
+                    chunks.append(chunk)
+                return name, b"".join(chunks).decode("utf-8", "ignore"), None
+        except ValueError as exc:
+            return name, None, str(exc)
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, ConnectionError, OSError) as exc:
+            last_err = str(exc)
+            if attempt < FEED_FETCH_RETRIES:
+                time.sleep(0.5 * (attempt + 1))
+        except Exception as exc:
+            return name, None, str(exc)
+    return name, None, last_err
 
 
 def fetch_all_feeds() -> tuple[dict[str, str], list[str]]:
@@ -732,7 +769,9 @@ def build_waf_rules_bundle(
             'or lower(http.request.uri.path) contains ".." '
             'or lower(http.request.uri.query) contains "../" '
             'or lower(http.request.uri.query) contains "<script" '
-            'or lower(http.request.uri.query) contains "union select" '
+            'or lower(http.request.uri.query) contains "union+select" '
+            'or lower(http.request.uri.query) contains "union%20select" '
+            'or lower(http.request.uri.query) contains "union/*" '
             'or lower(http.user_agent) contains "sqlmap" '
             'or lower(http.user_agent) contains "nikto" '
             'or lower(http.user_agent) contains "nmap" '
@@ -767,11 +806,7 @@ def build_waf_rules_bundle(
             if vp not in paths:
                 paths.append(vp)
         paths_expr = " ".join(f'"{p}"' for p in paths)
-        return (
-            f'not (http.request.uri.path in {{{paths_expr}}} '
-            'or ends_with(lower(http.request.uri.path), "/llms.txt") '
-            'or ends_with(lower(http.request.uri.path), "/sitemap.xml"))'
-        )
+        return f"not http.request.uri.path in {{{paths_expr}}}"
 
     def build_host_guard(zname: str, skip_hosts: list[str] | None = None) -> str:
         hosts = [_validate_wf_host(h, zname) for h in (skip_hosts or []) if h and h.strip()]
@@ -1611,16 +1646,27 @@ def build_blocklist(
             for net in ipaddress.summarize_address_range(cls(s), cls(e)):
                 cf_ip = format_cf_ip(net)
                 cc = classify_cc((int(net.network_address), int(net.broadcast_address)), ver)
-                mid = (int(net.network_address) + int(net.broadcast_address)) // 2
-                a = lookup_asn(mid, rows, starts)
-                org = asn_name.get(a, "Unknown") if a else "Unknown"
-                as_label = f"AS{a} {org}" if a else "AS-Unknown"
+                net_start = int(net.network_address)
+                net_end = int(net.broadcast_address)
+                a_start = lookup_asn(net_start, rows, starts)
+                a_end = lookup_asn(net_end, rows, starts)
+                a_mid = lookup_asn((net_start + net_end) // 2, rows, starts)
+                if a_start is not None and a_start == a_end == a_mid:
+                    a = a_start
+                    org = asn_name.get(a, "Unknown")
+                    as_label = f"AS{a} {org}"
+                elif a_start is None and a_end is None and a_mid is None:
+                    a = None
+                    as_label = "AS-Unknown"
+                else:
+                    a = None
+                    as_label = "AS-Mixed"
                 desc = sanitize_desc(f"{tag} | {cc} | {as_label}")
                 csv_rows.append((cf_ip, desc))
                 txt_lines.append(cf_ip)
                 tier_counts[tag] += 1
                 cc_counts[cc] += 1
-                if a:
+                if a is not None:
                     asn_cidr_cnt[a] += 1
                     if ver == 4:
                         asn_v4_ips[a] += net.num_addresses
