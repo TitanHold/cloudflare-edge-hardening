@@ -825,6 +825,9 @@ class TestApplyHardening(unittest.TestCase):
         self.assertIn('"union+select"', r1)
         self.assertIn('"union%20select"', r1)
         self.assertIn('"union/*"', r1)
+        self.assertIn('lower(http.request.uri.path) contains "%2e%2e"', r1)
+        self.assertIn('lower(http.request.uri.query) contains "%2e%2e"', r1)
+        self.assertIn('lower(http.request.uri.query) contains "%3cscript"', r1)
         for rule in rules[1:]:
             expr = rule["expression"]
             self.assertNotIn('ends_with(lower(http.request.uri.path), "/llms.txt")', expr)
