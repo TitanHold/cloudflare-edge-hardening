@@ -1055,26 +1055,36 @@ def build_blocklist(
     for line in raw["geo_cc_v4"].splitlines():
         p = line.split(",")
         if len(p) >= 3:
-            cc = p[2]
-            if cc == "US":
-                iv = (ip4_int(p[0]), ip4_int(p[1]))
-                us4_raw.append(iv)
-                allowed4_raw.append(iv)
-            elif cc == "CA":
-                iv = (ip4_int(p[0]), ip4_int(p[1]))
-                ca4_raw.append(iv)
-                allowed4_raw.append(iv)
-            elif cc in ALLOWED_COUNTRY_SET:
-                allowed4_raw.append((ip4_int(p[0]), ip4_int(p[1])))
+            cc = p[2].strip().upper()
+            try:
+                if cc == "US":
+                    iv = (ip4_int(p[0].strip()), ip4_int(p[1].strip()))
+                    us4_raw.append(iv)
+                    allowed4_raw.append(iv)
+                elif cc == "CA":
+                    iv = (ip4_int(p[0].strip()), ip4_int(p[1].strip()))
+                    ca4_raw.append(iv)
+                    allowed4_raw.append(iv)
+                elif cc in ALLOWED_COUNTRY_SET:
+                    allowed4_raw.append((ip4_int(p[0].strip()), ip4_int(p[1].strip())))
+            except (ValueError, OSError):
+                continue
 
     us6_raw, ca6_raw = [], []
     for line in raw["geo_cc_v6"].splitlines():
         p = line.split(",")
         if len(p) >= 3:
-            if p[2] == "US":
-                us6_raw.append((ip6_int(p[0]), ip6_int(p[1])))
-            elif p[2] == "CA":
-                ca6_raw.append((ip6_int(p[0]), ip6_int(p[1])))
+            cc = p[2].strip().upper()
+            try:
+                if cc == "US":
+                    us6_raw.append((ip6_int(p[0].strip()), ip6_int(p[1].strip())))
+                elif cc == "CA":
+                    ca6_raw.append((ip6_int(p[0].strip()), ip6_int(p[1].strip())))
+            except (ValueError, OSError):
+                continue
+
+    if not us4_raw or not ca4_raw:
+        raise RuntimeError("Parsed empty US/CA IPv4 GeoIP ranges from geo_cc_v4 feed")
 
     us4 = subtract_ivs(merge_ivs(us4_raw), bogons4)
     ca4 = subtract_ivs(merge_ivs(ca4_raw), bogons4)
@@ -1102,8 +1112,11 @@ def build_blocklist(
     for line in raw["geo_asn_v4"].splitlines():
         p = line.split(",", 3)
         if len(p) >= 4:
-            a = int(p[2])
-            s, e = ip4_int(p[0]), ip4_int(p[1])
+            try:
+                a = int(p[2].strip())
+                s, e = ip4_int(p[0].strip()), ip4_int(p[1].strip())
+            except (ValueError, OSError):
+                continue
             asn_name[a] = p[3].strip('"')
             asn4_rows.append((s, e, a))
             asn4_by_num[a].append((s, e))
@@ -1114,8 +1127,11 @@ def build_blocklist(
     for line in raw["geo_asn_v6"].splitlines():
         p = line.split(",", 3)
         if len(p) >= 4:
-            a = int(p[2])
-            s, e = ip6_int(p[0]), ip6_int(p[1])
+            try:
+                a = int(p[2].strip())
+                s, e = ip6_int(p[0].strip()), ip6_int(p[1].strip())
+            except (ValueError, OSError):
+                continue
             asn_name.setdefault(a, p[3].strip('"'))
             asn6_rows.append((s, e, a))
             asn6_by_num[a].append((s, e))
@@ -1690,7 +1706,7 @@ def build_blocklist(
         for ip_s in txt_lines:
             fh.write(f"{ip_s}\n")
 
-    waf_path.write_text(json.dumps(waf_bundle, indent=2) + "\n", encoding="utf-8")
+    waf_path.write_text(json.dumps(waf_bundle, indent=2) + "\n", encoding="utf-8", newline="\n")
 
     total_v4_addrs = sum(e - s + 1 for s, e, _ in final_v4)
     elapsed = time.time() - t0
@@ -1758,7 +1774,7 @@ def build_blocklist(
         for w in warnings:
             report_lines.append(f"- {w}")
 
-    rep_path.write_text("\n".join(report_lines) + "\n", encoding="utf-8")
+    rep_path.write_text("\n".join(report_lines) + "\n", encoding="utf-8", newline="\n")
 
     if not quiet:
         print(

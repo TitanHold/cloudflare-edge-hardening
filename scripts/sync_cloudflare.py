@@ -16,6 +16,7 @@ import socket
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -25,6 +26,28 @@ RETRY_BACKOFFS = (2, 4, 8, 16, 30)
 RETRYABLE_STATUS = {429, 500, 502, 503, 504}
 IDEMPOTENT_METHODS = {"GET", "HEAD", "PUT", "PATCH", "DELETE"}
 MAX_RETRY_AFTER_S = 120.0
+MAX_ERROR_BODY_CHARS = 500
+_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
+def _redact_token(text: str, token: str) -> str:
+    if token and token in text:
+        return text.replace(token, "[REDACTED]")
+    return text
+
+
+def _validate_base_url(base_url: str) -> str:
+    cleaned = base_url.strip().rstrip("/")
+    parsed = urllib.parse.urlsplit(cleaned)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    if scheme == "https" and host:
+        return cleaned
+    if scheme == "http" and host in _LOOPBACK_HOSTS:
+        return cleaned
+    raise ValueError(
+        f"Refusing insecure or invalid Cloudflare base URL {base_url!r}; use https:// (or http:// loopback for tests)."
+    )
 
 
 def _retry_after_seconds(header_value: str | None, default: float) -> float:
@@ -100,7 +123,7 @@ class CloudflareClient:
         poll_timeout: float = 300.0,
     ) -> None:
         self.token = token
-        self.base_url = base_url.rstrip("/")
+        self.base_url = _validate_base_url(base_url)
         self.timeout = timeout
         self.poll_interval = poll_interval
         self.poll_timeout = poll_timeout
@@ -111,6 +134,8 @@ class CloudflareClient:
         path: str,
         payload: object | None = None,
     ) -> dict:
+        if not path.startswith("/"):
+            raise ValueError(f"Cloudflare API path must start with '/': {path!r}")
         url = f"{self.base_url}{path}"
         body = json.dumps(payload).encode("utf-8") if payload is not None else None
         headers = {
@@ -143,7 +168,10 @@ class CloudflareClient:
                         )
                     return data
             except urllib.error.HTTPError as exc:
-                err_body = exc.read().decode("utf-8", "ignore")
+                err_body = _redact_token(
+                    exc.read().decode("utf-8", "ignore")[:MAX_ERROR_BODY_CHARS],
+                    self.token,
+                )
                 retryable = exc.code == 429 or (idempotent and exc.code in RETRYABLE_STATUS)
                 if retryable and can_retry:
                     wait_s = _retry_after_seconds(exc.headers.get("Retry-After") if exc.headers else None, RETRY_BACKOFFS[attempt])
@@ -155,12 +183,13 @@ class CloudflareClient:
                     status_code=exc.code,
                 ) from exc
             except (urllib.error.URLError, socket.timeout, TimeoutError, ConnectionError, http.client.HTTPException) as exc:
+                msg = _redact_token(str(exc), self.token)
                 if idempotent and can_retry:
                     wait_s = RETRY_BACKOFFS[attempt]
-                    print(f"  [network error: {exc}] Waiting {wait_s:g}s before retry ({attempt + 1}/{len(RETRY_BACKOFFS)})...")
+                    print(f"  [network error: {msg}] Waiting {wait_s:g}s before retry ({attempt + 1}/{len(RETRY_BACKOFFS)})...")
                     time.sleep(wait_s)
                     continue
-                raise CloudflareAPIError(f"Network error on {method} {path}: {exc}") from exc
+                raise CloudflareAPIError(f"Network error on {method} {path}: {msg}") from exc
 
         raise CloudflareAPIError(f"Exhausted retries on {method} {path}")
 
