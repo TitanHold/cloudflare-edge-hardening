@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter, defaultdict
+from collections.abc import Iterable
 from datetime import datetime, timedelta, timezone
 import json
 import os
@@ -73,6 +74,8 @@ SUSPICIOUS_UA_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 UTILITY_HOST_ALLOWED_PATHS: dict[str, frozenset[str]] = {
     "mta-sts.": frozenset({"/.well-known/mta-sts.txt"}),
 }
+
+DEFAULT_UTILITY_HOST_PREFIXES: tuple[str, ...] = ("mta-sts.", "mcp-", "ssh.")
 
 FW_PAGE_QUERY = """
 query FirewallPage($zoneTag: string!, $since: Time!, $until: Time!, $limit: Int!) {
@@ -417,9 +420,21 @@ def analyze_zone_firewall(
     events: list[dict],
     known_asns: set[int] | None = None,
     truncated: bool = False,
+    utility_host_prefixes: Iterable[str] | None = None,
 ) -> dict:
     """Pure PII-free pattern analysis of blocked/challenged Cloudflare firewall events."""
     known = known_asns or set()
+    utility_prefixes = tuple(
+        dict.fromkeys(
+            p.strip().lower()
+            for p in (
+                utility_host_prefixes
+                if utility_host_prefixes is not None
+                else DEFAULT_UTILITY_HOST_PREFIXES
+            )
+            if p and p.strip()
+        )
+    )
     actions: Counter[str] = Counter()
     sources: Counter[str] = Counter()
     rules: Counter[tuple[str, str, str]] = Counter()
@@ -484,13 +499,13 @@ def analyze_zone_firewall(
             rule1_escalation_gaps[(exp_cls, action, path[:80])] += 1
 
         # 3. Discovery endpoint getting blocked or challenged on public hosts
-        # Skip utility/internal subdomains (mta-sts.*, mcp-*, agy-ssh.*) where non-API paths are intentionally blocked,
+        # Skip utility/internal subdomains (mta-sts.*, mcp-*, ssh.*) where non-API paths are intentionally blocked,
         # and ignore Cloudflare Free Bot Fight Mode (`botFight`), which does not honor custom-rule `exempt_paths`.
         if (
             path.lower() in DISCOVERY_PATHS
             and (action == "block" or "challenge" in action)
             and source != "botFight"
-            and not host.startswith(("mta-sts.", "mcp-", "agy-ssh."))
+            and (not utility_prefixes or not host.startswith(utility_prefixes))
         ):
             discovery_false_positives[(action, host, path.lower())] += 1
 
@@ -1049,6 +1064,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--zone", action="append", default=[], help="Explicit zone spec: name:zone_id[:strict|open_source] (repeatable)")
     parser.add_argument("--strict-host", action="append", default=[], help="Hostname expected to enforce strict CA/US geo-blocking in RUM audit (repeatable)")
+    parser.add_argument(
+        "--utility-host-prefix",
+        action="append",
+        default=[],
+        help="Additional utility/internal host prefix (e.g. 'bastion.') exempt from discovery false-positive alerts (repeatable)",
+    )
     parser.add_argument("--hours", type=int, default=72, help="Lookback window in hours (default: 72, max: 720)")
     parser.add_argument("--max-events", type=int, default=6000, help="Max paginated firewall events per zone (default: 6000)")
     parser.add_argument("--no-rum", action="store_true", help="Skip account-level RUM pageload analysis")
@@ -1100,6 +1121,9 @@ def main(argv: list[str] | None = None) -> int:
     since_iso = (now - timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
     until_iso = now.strftime("%Y-%m-%dT%H:%M:%SZ")
     known_asns = extract_asns_from_waf_bundle(args.waf_bundle)
+    utility_prefixes = DEFAULT_UTILITY_HOST_PREFIXES + tuple(
+        p.strip().lower() for p in args.utility_host_prefix if p and p.strip()
+    )
 
     zone_reports: dict[str, dict] = {}
     for z in zones:
@@ -1111,7 +1135,13 @@ def main(argv: list[str] | None = None) -> int:
             token, zid, since_iso, until_iso, max_events=max(100, args.max_events)
         )
         http_groups = fetch_http_1h_groups(token, zid, since_iso, until_iso, hours=hours)
-        fw_summary = analyze_zone_firewall(zname, fw_events, known_asns=known_asns, truncated=truncated)
+        fw_summary = analyze_zone_firewall(
+            zname,
+            fw_events,
+            known_asns=known_asns,
+            truncated=truncated,
+            utility_host_prefixes=utility_prefixes,
+        )
         http_summary = analyze_zone_http_slipthrough(
             zname, http_groups, fw_summary, profile=profile, allowed_countries=allowed_cc
         )
