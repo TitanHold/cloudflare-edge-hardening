@@ -196,6 +196,21 @@ def _redact_token(text: str, token: str) -> str:
     return text
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001
+        return None
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+_ORIG_URLOPEN = urllib.request.urlopen
+
+
+def _open_no_redirect(req: urllib.request.Request, timeout: int):
+    if urllib.request.urlopen is not _ORIG_URLOPEN:
+        return urllib.request.urlopen(req, timeout=timeout)
+    return _NO_REDIRECT_OPENER.open(req, timeout=timeout)
+
+
 def gql_request(token: str, query: str, variables: dict, timeout: int = 30) -> dict:
     payload = json.dumps({"query": query, "variables": variables}).encode("utf-8")
     req = urllib.request.Request(
@@ -209,10 +224,13 @@ def gql_request(token: str, query: str, variables: dict, timeout: int = 30) -> d
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _open_no_redirect(req, timeout=timeout) as resp:
             body = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
-        detail = _redact_token(exc.read().decode("utf-8", errors="replace")[:300], token)
+        try:
+            detail = _redact_token(exc.read().decode("utf-8", errors="replace")[:300], token)
+        finally:
+            exc.close()
         raise RuntimeError(f"Cloudflare GraphQL HTTP {exc.code}: {detail}") from exc
     if body.get("errors"):
         msgs = _redact_token("; ".join(str(e.get("message", e)) for e in body["errors"]), token)
@@ -229,10 +247,13 @@ def discover_zones_via_api(token: str, timeout: int = 20) -> list[dict]:
             headers={"Authorization": f"Bearer {token}", "User-Agent": USER_AGENT},
         )
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with _open_no_redirect(req, timeout=timeout) as resp:
                 body = json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
-            detail = _redact_token(exc.read().decode("utf-8", errors="replace")[:300], token)
+            try:
+                detail = _redact_token(exc.read().decode("utf-8", errors="replace")[:300], token)
+            finally:
+                exc.close()
             raise RuntimeError(f"Zone discovery HTTP {exc.code}: {detail}") from exc
         if not body.get("success"):
             raise RuntimeError(_redact_token(f"Zone discovery failed: {body.get('errors')}", token))

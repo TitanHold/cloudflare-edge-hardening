@@ -695,6 +695,52 @@ class TestWave3Hardening(MockServerCase):
             c.request("GET", "zones")
         self.assertEqual(sc._redact_token(f"echoed {TOKEN} here", TOKEN), "echoed [REDACTED] here")
 
+    def test_authenticated_clients_reject_http_redirects(self) -> None:
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import analyze_traffic as at
+
+        seen_paths: list[str] = []
+
+        class _RedirectHandler(BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                seen_paths.append(self.path)
+                self.send_response(302)
+                self.send_header("Location", "http://127.0.0.1:1/steal")
+                self.end_headers()
+
+            def do_POST(self):  # noqa: N802
+                seen_paths.append(self.path)
+                self.send_response(307)
+                self.send_header("Location", "http://127.0.0.1:1/steal")
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        srv = HTTPServer(("127.0.0.1", 0), _RedirectHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        try:
+            c = sc.CloudflareClient(token=TOKEN, base_url=base)
+            with self.assertRaises(sc.CloudflareAPIError) as ctx:
+                c.request("GET", "/accounts")
+            self.assertEqual(ctx.exception.status_code, 302)
+
+            with mock.patch.object(at, "GRAPHQL_URL", f"{base}/graphql"):
+                with self.assertRaises(RuntimeError) as gctx:
+                    at.gql_request(TOKEN, "{ viewer {} }", {})
+                self.assertIn("HTTP 307", str(gctx.exception))
+
+            with mock.patch.object(at, "ZONES_API_URL", f"{base}/zones?per_page=50"):
+                with self.assertRaises(RuntimeError) as zctx:
+                    at.discover_zones_via_api(TOKEN)
+                self.assertIn("HTTP 302", str(zctx.exception))
+            self.assertEqual(len(seen_paths), 3)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
