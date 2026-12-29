@@ -190,6 +190,12 @@ def extract_asns_from_waf_bundle(bundle_path: Path) -> set[int]:
     return asns
 
 
+def _redact_token(text: str, token: str) -> str:
+    if token and token in text:
+        return text.replace(token, "[REDACTED]")
+    return text
+
+
 def gql_request(token: str, query: str, variables: dict, timeout: int = 30) -> dict:
     payload = json.dumps({"query": query, "variables": variables}).encode("utf-8")
     req = urllib.request.Request(
@@ -206,28 +212,39 @@ def gql_request(token: str, query: str, variables: dict, timeout: int = 30) -> d
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             body = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")[:300]
+        detail = _redact_token(exc.read().decode("utf-8", errors="replace")[:300], token)
         raise RuntimeError(f"Cloudflare GraphQL HTTP {exc.code}: {detail}") from exc
     if body.get("errors"):
-        msgs = "; ".join(str(e.get("message", e)) for e in body["errors"])
+        msgs = _redact_token("; ".join(str(e.get("message", e)) for e in body["errors"]), token)
         raise RuntimeError(f"Cloudflare GraphQL error: {msgs}")
     return body.get("data") or {}
 
 
 def discover_zones_via_api(token: str, timeout: int = 20) -> list[dict]:
-    req = urllib.request.Request(
-        ZONES_API_URL,
-        headers={"Authorization": f"Bearer {token}", "User-Agent": USER_AGENT},
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        body = json.loads(resp.read().decode("utf-8"))
-    if not body.get("success"):
-        raise RuntimeError(f"Zone discovery failed: {body.get('errors')}")
-    return [
-        {"name": z["name"], "zone_id": z["id"], "profile": "open_source"}
-        for z in (body.get("result") or [])
-        if z.get("name") and z.get("id")
-    ]
+    found: list[dict] = []
+    page = 1
+    while True:
+        req = urllib.request.Request(
+            f"{ZONES_API_URL}&page={page}",
+            headers={"Authorization": f"Bearer {token}", "User-Agent": USER_AGENT},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            detail = _redact_token(exc.read().decode("utf-8", errors="replace")[:300], token)
+            raise RuntimeError(f"Zone discovery HTTP {exc.code}: {detail}") from exc
+        if not body.get("success"):
+            raise RuntimeError(_redact_token(f"Zone discovery failed: {body.get('errors')}", token))
+        batch = body.get("result") or []
+        for z in batch:
+            if z.get("name") and z.get("id"):
+                found.append({"name": z["name"], "zone_id": z["id"], "profile": "open_source"})
+        info = body.get("result_info") or {}
+        total_pages = int(info.get("total_pages") or 1)
+        if page >= total_pages or not batch:
+            return found
+        page += 1
 
 
 def _event_dedup_key(ev: dict) -> tuple[str, bool]:
@@ -283,6 +300,8 @@ def fetch_paginated_firewall_events(
 
         skip_counts = dict(prev_boundary_counts)
         added_this_page = 0
+        added_at_oldest: dict[str, int] = {}
+        oldest_dt = str(batch[-1].get("datetime") or "")
         for ev in batch:
             ev_dt = str(ev.get("datetime") or "")
             key, is_ray = _event_dedup_key(ev)
@@ -297,12 +316,13 @@ def fetch_paginated_firewall_events(
                     continue
             collected.append(ev)
             added_this_page += 1
+            if not is_ray and oldest_dt and ev_dt == oldest_dt:
+                added_at_oldest[key] = added_at_oldest.get(key, 0) + 1
             if len(collected) >= max_events:
                 break
 
         if len(batch) < batch_limit:
             break
-        oldest_dt = str(batch[-1].get("datetime") or "")
         if not oldest_dt or (oldest_dt > cursor_until) or (oldest_dt == cursor_until and added_this_page == 0):
             truncated = True
             break
@@ -310,16 +330,13 @@ def fetch_paginated_firewall_events(
             truncated = True
             break
 
-        # Track multiplicity of events at `oldest_dt` for the next inclusive overlap page.
+        # Track multiplicity of events at `oldest_dt` for the next inclusive overlap page
+        # without double-counting rows already skipped from the previous page.
         next_boundary_counts: dict[str, int] = {}
         if oldest_dt == prev_boundary_dt:
             next_boundary_counts.update(prev_boundary_counts)
-        for ev in batch:
-            if str(ev.get("datetime") or "") != oldest_dt:
-                continue
-            key, is_ray = _event_dedup_key(ev)
-            if not is_ray:
-                next_boundary_counts[key] = next_boundary_counts.get(key, 0) + 1
+        for key, cnt in added_at_oldest.items():
+            next_boundary_counts[key] = next_boundary_counts.get(key, 0) + cnt
         prev_boundary_dt = oldest_dt
         prev_boundary_counts = next_boundary_counts
         cursor_until = oldest_dt
@@ -1051,7 +1068,11 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     if not zones:
-        zones = discover_zones_via_api(token)
+        try:
+            zones = discover_zones_via_api(token)
+        except Exception as exc:
+            print(f"Error: {_redact_token(str(exc), token)}", file=sys.stderr)
+            return 1
 
     hours = max(1, min(720, int(args.hours)))
     now = datetime.now(timezone.utc)
@@ -1122,10 +1143,10 @@ def main(argv: list[str] | None = None) -> int:
     md = render_markdown_report(report)
     if args.out_json:
         args.out_json.parent.mkdir(parents=True, exist_ok=True)
-        args.out_json.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        args.out_json.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8", newline="\n")
     if args.out_md:
         args.out_md.parent.mkdir(parents=True, exist_ok=True)
-        args.out_md.write_text(md, encoding="utf-8")
+        args.out_md.write_text(md, encoding="utf-8", newline="\n")
 
     if args.as_json:
         print(json.dumps(report, indent=2))

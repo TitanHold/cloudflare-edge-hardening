@@ -687,6 +687,14 @@ class TestWave3Hardening(MockServerCase):
                 )
             self.assertTrue(all(c[0] == "GET" for c in self.state.calls), self.state.calls)
 
+    def test_sync_cloudflare_base_url_path_and_token_redaction(self) -> None:
+        with self.assertRaises(ValueError):
+            sc.CloudflareClient(token=TOKEN, base_url="http://api.cloudflare.com/client/v4")
+        c = sc.CloudflareClient(token=TOKEN, base_url="http://127.0.0.1:9")
+        with self.assertRaises(ValueError):
+            c.request("GET", "zones")
+        self.assertEqual(sc._redact_token(f"echoed {TOKEN} here", TOKEN), "echoed [REDACTED] here")
+
 
 if __name__ == "__main__":
     unittest.main()

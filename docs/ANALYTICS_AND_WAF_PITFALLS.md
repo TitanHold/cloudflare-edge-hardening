@@ -54,7 +54,13 @@ Pages-embedded snippets already present in HTML on excluded hosts continue repor
 
 ## 4. WAF Rule #5 vs. Discovery Files (`llms.txt`, Sitemaps, `security.txt`)
 
-Automated documentation fetchers, feed validators, and LLM tooling frequently use empty User-Agents or libraries like `python-requests`, `httpx`, `aiohttp`, or `curl`. Ensure WAF Rule #5 exempts discovery files across root and subdirectory/subdomain mounts:
+Automated documentation fetchers, feed validators, and LLM tooling frequently use empty User-Agents or libraries like `python-requests`, `httpx`, `aiohttp`, or `curl`. By default, `scripts/build_blocklist.py` exempts the exact canonical discovery paths across Rules 2–5 (`strict`) or 2–4 (`open_source`):
+
+```text
+not http.request.uri.path in {"/robots.txt" "/llms.txt" "/llms-full.txt" "/.well-known/security.txt" "/sitemap.xml" "/sitemap-hub.xml"}
+```
+
+If you also mount docs or sitemaps under subdirectories, you can add `ends_with` clauses in a custom rule override:
 
 ```text
 not (

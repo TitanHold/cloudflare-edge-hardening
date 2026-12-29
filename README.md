@@ -24,7 +24,7 @@ Overcomes Cloudflare Dashboard's 100-line CSV upload limit and Free-plan quotas 
 2. **Rule 2 (`block`, `not cf.client.bot` + discovery exemption):** Enforces a 27-country explicit allowlist, blocks global Tor (`T1`) and unknown GeoIP (`XX`), and blocks `$us_ca_untrustworthy` (`< 10,000` deduplicated CIDRs/IPs) while keeping discovery files (`/robots.txt`, `/sitemap.xml`, `/llms.txt`, `/llms-full.txt`, `/.well-known/security.txt`) globally readable.
 3. **Rule 3 (`block`, `not cf.client.bot` + discovery exemption):** Offloads `~475` high-abuse global hosting, VPS, bulletproof, commercial VPN, scanner, and Spamhaus `ASN-DROP` ASNs directly into inline `ip.src.asnum in {...}`, freeing IP list slots for single-IP/small-CIDR threat intel.
 4. **Rule 4 (`managed_challenge`, `not cf.client.bot` + discovery exemption):** Challenges non-CA/US traffic from vetted allied countries on HTML/application routes while exempting public discovery endpoints.
-5. **Rule 5 (`managed_challenge`, `not cf.client.bot`):** Challenges CA/US empty User-Agents, `HTTP/1.0`, and scripted scrapers (`python-requests`, `aiohttp`, `httpx`, `go-http-client`, `scrapy`, `headlesschrome`, etc.) while exempting discovery endpoints (`/robots.txt`, `/llms.txt`, `/llms-full.txt`, `*/llms.txt`, `*/sitemap.xml`, `/sitemap-hub.xml`, `/.well-known/security.txt`).
+5. **Rule 5 (`managed_challenge`, `not cf.client.bot`):** Challenges CA/US empty User-Agents, `HTTP/1.0`, and scripted scrapers (`python-requests`, `aiohttp`, `httpx`, `go-http-client`, `scrapy`, `headlesschrome`, etc.) while exempting canonical discovery endpoints (`/robots.txt`, `/llms.txt`, `/llms-full.txt`, `/.well-known/security.txt`, `/sitemap.xml`, `/sitemap-hub.xml`). *(In `open_source` profile, this scraper rule runs as Rule 4 with no country-challenge rule.)*
 
 ### 3. Live Edge Verification (`scripts/verify_live.py`)
 Probes live endpoints after deployment to verify HTTP status codes, security headers, WAF block/challenge behavior, discovery exemptions, optional Zaraz/RUM integrity (single beacon check), and `*.pages.dev` canonical redirects.
@@ -148,15 +148,23 @@ cloudflare-edge-hardening/
 |   |-- SECURITY_AND_PERFORMANCE.md   # Cloudflare Free-plan optimization guide
 |   `-- ANALYTICS_AND_WAF_PITFALLS.md # Field-tested Zaraz, RUM & WAF edge-case notes
 |-- scripts/
+|   |-- analyze_traffic.py            # Read-only, PII-free GraphQL traffic & slip-through analyzer
+|   |-- apply_hardening.py            # Declarative zone/DNS/Pages hardening script
 |   |-- build_blocklist.py            # Live feed aggregator + 5-rule WAF bundle builder
-|   |-- verify_blocklist.py           # Disjointness, canary & Rule-3 deduplication checks
+|   |-- compile_zone_entrypoints.py   # Offline declarative compiler for zones/<zone>.d/*.json
 |   |-- sync_cloudflare.py            # Chunk-safe Custom IP List uploader (>100-line bypass)
 |   |-- sync_waf_rules.py             # Free-plan 5-rule WAF deployer
-|   |-- apply_hardening.py            # Declarative zone/DNS/Pages hardening script
+|   |-- verify_blocklist.py           # Disjointness, canary & Rule-3 deduplication checks
 |   `-- verify_live.py                # Post-deploy live HTTP & security probe suite
+|-- zones/
+|   |-- eyeeh.ca.d/                   # Declarative fragments for eyeeh.ca zone
+|   `-- titanhold.ca.d/               # Declarative fragments for titanhold.ca zone
 `-- tests/
-    |-- test_sync_cloudflare.py       # Ephemeral mock API tests for IP list upload/retries
-    `-- test_hardening_and_waf.py     # Unit & mock API tests for WAF profiles & hardening
+    |-- test_analyze_traffic.py       # Unit tests for GraphQL traffic analyzer & pagination dedup
+    |-- test_hardening_and_waf.py     # Unit & mock API tests for WAF profiles & hardening
+    |-- test_probe.py                 # Unit tests for read-only --probe mode
+    |-- test_remediation.py           # Regression tests for guards, pagination, retries & validation
+    `-- test_sync_cloudflare.py       # Ephemeral mock API tests for IP list upload/retries
 ```
 
 ## Running Tests

@@ -509,6 +509,73 @@ class TestAnalyzeTraffic(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(seen_bundle_paths[0].name, "waf_rules_bundle.json")
 
+    def test_pagination_same_timestamp_boundary_does_not_double_count(self) -> None:
+        ev = {
+            "datetime": "2026-12-20T00:00:00Z",
+            "action": "block",
+            "source": "firewallCustom",
+            "ruleId": "r1",
+            "clientRequestPath": "/p",
+        }
+        ev1 = dict(ev, clientRequestPath="/1")
+        ev2 = dict(ev, clientRequestPath="/2")
+        responses = [
+            # Page 1 (limit=3): ev1 + 2*ev at T0 (boundary count for ev = 2)
+            {"viewer": {"zones": [{"firewallEventsAdaptive": [dict(ev1), dict(ev), dict(ev)]}]}},
+            # Page 2: 2 skipped + 1 new ev at T0 (true boundary count = 3, NOT 2+3=5)
+            {"viewer": {"zones": [{"firewallEventsAdaptive": [dict(ev), dict(ev), dict(ev)]}]}},
+            # Page 3: 3 skipped + 1 new ev at T0
+            {"viewer": {"zones": [{"firewallEventsAdaptive": [dict(ev), dict(ev), dict(ev), dict(ev)]}]}},
+            # Page 4: older/distinct event terminates pagination
+            {"viewer": {"zones": [{"firewallEventsAdaptive": [dict(ev2)]}]}},
+        ]
+        with patch.object(at, "gql_request", side_effect=responses):
+            events, truncated = at.fetch_paginated_firewall_events(
+                "tok", "zid", "2026-12-19T00:00:00Z", "2026-12-21T00:00:00Z", max_events=20, page_size=3
+            )
+        self.assertFalse(truncated)
+        # ev1 + 2*ev (p1) + 1*ev (p2) + 1*ev (p3) + ev2 (p4) = 6 events
+        self.assertEqual(len(events), 6)
+
+    def test_discover_zones_via_api_paginates_and_redacts_token(self) -> None:
+        import io
+        from urllib.error import HTTPError
+
+        class _FakeResp:
+            def __init__(self, body: dict) -> None:
+                self._raw = json.dumps(body).encode("utf-8")
+
+            def read(self) -> bytes:
+                return self._raw
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        p1 = _FakeResp({
+            "success": True,
+            "result": [{"name": "a.example", "id": "z1"}],
+            "result_info": {"page": 1, "total_pages": 2},
+        })
+        p2 = _FakeResp({
+            "success": True,
+            "result": [{"name": "b.example", "id": "z2"}],
+            "result_info": {"page": 2, "total_pages": 2},
+        })
+        with patch.object(at.urllib.request, "urlopen", side_effect=[p1, p2]) as op:
+            zones = at.discover_zones_via_api("secret_tok_123")
+        self.assertEqual([z["name"] for z in zones], ["a.example", "b.example"])
+        self.assertEqual(op.call_count, 2)
+
+        err = HTTPError(at.GRAPHQL_URL, 403, "Forbidden", {}, io.BytesIO(b"bad secret_tok_123"))
+        with patch.object(at.urllib.request, "urlopen", side_effect=err):
+            with self.assertRaises(RuntimeError) as ctx:
+                at.gql_request("secret_tok_123", "{viewer{}}", {})
+        self.assertNotIn("secret_tok_123", str(ctx.exception))
+        self.assertIn("[REDACTED]", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()
