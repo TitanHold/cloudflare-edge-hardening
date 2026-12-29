@@ -171,7 +171,7 @@ class TestAnalyzeTraffic(unittest.TestCase):
                 "clientAsn": 14061,
                 "clientASNDescription": "DigitalOcean",
                 "clientCountryName": "US",
-                "clientRequestHTTPHost": "agy-ssh.example.com",
+                "clientRequestHTTPHost": "ssh.example.com",
                 "clientRequestHTTPMethodName": "GET",
                 "clientRequestPath": "/robots.txt",
                 "userAgent": "",
@@ -575,6 +575,34 @@ class TestAnalyzeTraffic(unittest.TestCase):
                 at.gql_request("secret_tok_123", "{viewer{}}", {})
         self.assertNotIn("secret_tok_123", str(ctx.exception))
         self.assertIn("[REDACTED]", str(ctx.exception))
+
+    def test_custom_utility_host_prefix_suppresses_discovery_false_positives(self) -> None:
+        events = [
+            {
+                "datetime": "2026-12-20T08:00:00Z",
+                "action": "block",
+                "source": "firewallCustom",
+                "ruleId": "r5",
+                "clientAsn": 14061,
+                "clientASNDescription": "DigitalOcean",
+                "clientCountryName": "US",
+                "clientRequestHTTPHost": "bastion-eu.example.com",
+                "clientRequestHTTPMethodName": "GET",
+                "clientRequestPath": "/robots.txt",
+                "userAgent": "",
+            }
+        ]
+        default_res = at.analyze_zone_firewall("example.com", events, known_asns=set(), truncated=False)
+        self.assertEqual(len(default_res["discovery_false_positives"]), 1)
+
+        custom_res = at.analyze_zone_firewall(
+            "example.com",
+            events,
+            known_asns=set(),
+            truncated=False,
+            utility_host_prefixes=("mta-sts.", "mcp-", "ssh.", "bastion-"),
+        )
+        self.assertEqual(custom_res["discovery_false_positives"], [])
 
 
 if __name__ == "__main__":
