@@ -60,6 +60,21 @@ def _retry_after_seconds(header_value: str | None, default: float) -> float:
     return default
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001
+        return None
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+_ORIG_URLOPEN = urllib.request.urlopen
+
+
+def _open_no_redirect(req: urllib.request.Request, timeout: int):
+    if urllib.request.urlopen is not _ORIG_URLOPEN:
+        return urllib.request.urlopen(req, timeout=timeout)
+    return _NO_REDIRECT_OPENER.open(req, timeout=timeout)
+
+
 class CloudflareAPIError(RuntimeError):
     """Raised on Cloudflare API errors or failed bulk operations."""
 
@@ -152,7 +167,7 @@ class CloudflareClient:
             can_retry = attempt < len(RETRY_BACKOFFS)
             req = urllib.request.Request(url, data=body, headers=headers, method=method)
             try:
-                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                with _open_no_redirect(req, timeout=self.timeout) as resp:
                     raw_body = resp.read().decode("utf-8", "replace")
                     try:
                         data = json.loads(raw_body)
@@ -168,13 +183,17 @@ class CloudflareClient:
                         )
                     return data
             except urllib.error.HTTPError as exc:
-                err_body = _redact_token(
-                    exc.read().decode("utf-8", "ignore")[:MAX_ERROR_BODY_CHARS],
-                    self.token,
-                )
+                try:
+                    err_body = _redact_token(
+                        exc.read().decode("utf-8", "ignore")[:MAX_ERROR_BODY_CHARS],
+                        self.token,
+                    )
+                    retry_hdr = exc.headers.get("Retry-After") if exc.headers else None
+                finally:
+                    exc.close()
                 retryable = exc.code == 429 or (idempotent and exc.code in RETRYABLE_STATUS)
                 if retryable and can_retry:
-                    wait_s = _retry_after_seconds(exc.headers.get("Retry-After") if exc.headers else None, RETRY_BACKOFFS[attempt])
+                    wait_s = _retry_after_seconds(retry_hdr, RETRY_BACKOFFS[attempt])
                     print(f"  [HTTP {exc.code}] Waiting {wait_s:g}s before retry ({attempt + 1}/{len(RETRY_BACKOFFS)})...")
                     time.sleep(wait_s)
                     continue
