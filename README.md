@@ -173,7 +173,16 @@ Zero external dependencies or network access needed for the test suite:
 
 ```bash
 python3 -m unittest discover -s tests -v
+python3 -O -m unittest discover -s tests
+python3 scripts/apply_hardening.py --config config.example.json --dry-run
 ```
+
+## Python & CI Quality Standards
+
+- **Zero-dependency Python stdlib baseline:** All scripts and tests target Python 3.10+ using only the standard library (no third-party runtime packages).
+- **Test & dry-run verification:** Run `python3 -m unittest discover -s tests -v`, verify assertion-stripped behavior with `python3 -O -m unittest discover -s tests` (so runtime safety guards never rely on `assert`), and validate offline CLI behavior via `--dry-run` (`apply_hardening.py --config config.example.json --dry-run`, `sync_waf_rules.py --help`).
+- **Static analysis & typing:** Adopt `ruff` (`ruff check` including security `S` rules + `ruff format --check`) and `mypy` type checking across `scripts/` and `tests/`.
+- **GitHub Actions & hygiene (`zizmor`):** Keep `.github/workflows/*.yml` pinned to full 40-char commit SHAs with minimal `permissions: contents: read` and `persist-credentials: false`, retain CodeQL (`python` + `actions`), audit workflows with `zizmor`, and preserve BOM-free UTF-8 + Unix LF endings.
 
 ## Further Reading
 
